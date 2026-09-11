@@ -571,7 +571,15 @@ pub fn render_review_window_contents(
             if q.is_empty() {
                 return true;
             }
+            // Match the saved scores as well as the live edit buffers: a row
+            // found via a cell value must not vanish mid-edit when the buffer
+            // stops matching — it only drops out once a save changes the data.
             review.rows[i].iteration.to_string().contains(&q)
+                || review.rows[i]
+                    .scores
+                    .iter()
+                    .flatten()
+                    .any(|v| v.to_string().contains(&q))
                 || review.edits[i]
                     .iter()
                     .flatten()
