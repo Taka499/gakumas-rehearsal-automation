@@ -12,6 +12,15 @@ Format (per docs/EXECPLAN_CHANGELOG_AND_JP_NOTES.md):
 
 # 更新履歴 / Changelog
 
+## v0.10.2 — 2026-09-11
+
+結果確認画面の検索フィルターの不具合を修正
+
+- 「結果の確認・修正」画面で、スコア検索に一致した行を編集すると、編集の途中で行が一覧から消えてしまう不具合を修正しました（保存するまで行は表示されたままになります）
+
+### English
+- Review window: a row matched by the score search no longer vanishes mid-edit when its cell value is edited away from the query. The filter now also matches the row's saved scores, so a row only leaves the filtered view after a save actually changes the data.
+
 ## v0.10.1 — 2026-07-16
 
 ホットキー撮影のクリップボードコピーと、ログファイルの自動整理を追加
