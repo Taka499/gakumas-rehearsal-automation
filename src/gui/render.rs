@@ -5,6 +5,7 @@
 use eframe::egui::{self, Color32, RichText, TextureHandle, Vec2};
 
 use super::copyable::CopyToast;
+use super::resume_icons::{self, ResumeIconCache};
 use super::state::{AutomationStatus, GuiState, ReviewState};
 use crate::analysis::statistics::{ColumnStats, DataSetStats};
 
@@ -211,14 +212,18 @@ pub struct ReviewActions {
 /// Renders the entire third column as a single state-driven panel: only the
 /// controls relevant to the current automation state are shown. The caller
 /// must wrap this in a vertical ScrollArea so content can never clip.
-pub fn render_control_panel(ui: &mut egui::Ui, state: &mut GuiState) -> PanelActions {
+pub fn render_control_panel(
+    ui: &mut egui::Ui,
+    state: &mut GuiState,
+    resume_icons: &ResumeIconCache,
+) -> PanelActions {
     let mut actions = PanelActions::default();
     // Clone the status so we can read it while mutating other GuiState fields
     // (the run-count DragValue and the resume combo both borrow state mutably).
     let status = state.status.clone();
 
     match &status {
-        AutomationStatus::Idle => render_idle(ui, state, &mut actions),
+        AutomationStatus::Idle => render_idle(ui, state, &mut actions, resume_icons),
         AutomationStatus::Running { current, total, .. } => {
             render_running(ui, state, *current, *total, &mut actions)
         }
@@ -234,7 +239,12 @@ pub fn render_control_panel(ui: &mut egui::Ui, state: &mut GuiState) -> PanelAct
 
 /// Idle: run-count input + Start, then the resume picker only if the on-disk
 /// scan found interrupted sessions.
-fn render_idle(ui: &mut egui::Ui, state: &mut GuiState, actions: &mut PanelActions) {
+fn render_idle(
+    ui: &mut egui::Ui,
+    state: &mut GuiState,
+    actions: &mut PanelActions,
+    resume_icons: &ResumeIconCache,
+) {
     ui.label(RichText::new("② 回数を設定して開始").strong());
     ui.add_space(8.0);
 
@@ -283,7 +293,7 @@ fn render_idle(ui: &mut egui::Ui, state: &mut GuiState, actions: &mut PanelActio
     if !state.resumable_sessions.is_empty() {
         ui.add_space(20.0);
         ui.separator();
-        render_resume_section(ui, state, actions);
+        render_resume_section(ui, state, actions, resume_icons);
     }
 }
 
@@ -784,18 +794,24 @@ fn draw_stage_crop(
 /// The caller guarantees the list is non-empty. Each interrupted session gets
 /// its own row with a ▶再開 (resume) and a ✕ (dismiss) button; dismissing marks
 /// the session done on disk so it never lists again.
-fn render_resume_section(ui: &mut egui::Ui, state: &mut GuiState, actions: &mut PanelActions) {
+fn render_resume_section(
+    ui: &mut egui::Ui,
+    state: &mut GuiState,
+    actions: &mut PanelActions,
+    resume_icons: &ResumeIconCache,
+) {
     let count = state.resumable_sessions.len();
 
-    // Snapshot the row labels first so the picker can mutate `state` (the
-    // selected-index channel) inside the loop without a borrow conflict.
-    let rows: Vec<(usize, String)> = state
+    // Snapshot the row labels (and paths, for the portrait strips) first so the
+    // picker can mutate `state` (the selected-index channel) inside the loop
+    // without a borrow conflict.
+    let rows: Vec<(usize, String, std::path::PathBuf)> = state
         .resumable_sessions
         .iter()
         .enumerate()
         .map(|(i, s)| {
             let name = s.path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-            (i, format!("{} — {}/{}回", name, s.completed, s.total))
+            (i, format!("{} — {}/{}回", name, s.completed, s.total), s.path.clone())
         })
         .collect();
 
@@ -809,7 +825,7 @@ fn render_resume_section(ui: &mut egui::Ui, state: &mut GuiState, actions: &mut 
             );
             ui.add_space(6.0);
 
-            for (i, label) in rows {
+            for (i, label, path) in rows {
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new("▶ 再開").size(14.0)).clicked() {
                         state.selected_resume = Some(i);
@@ -823,6 +839,9 @@ fn render_resume_section(ui: &mut egui::Ui, state: &mut GuiState, actions: &mut 
                         state.selected_resume = Some(i);
                         actions.dismiss_selected = true;
                     }
+                    // Nine portraits of this session's lineup (none for sessions
+                    // predating start-page capture), then the name and count.
+                    resume_icons::draw_strip(ui, resume_icons, &path);
                     ui.label(label);
                 });
             }

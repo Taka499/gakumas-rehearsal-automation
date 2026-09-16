@@ -27,8 +27,8 @@ Terms used throughout. A **session** is one folder `output/YYYYMMDD_HHMMSS/` hol
 - [x] (2026-09-16) M1 — `src/automation/lineup.rs` (crop/distance/compare/save/load, `slot_name`), `icon_regions` + `lineup_match_threshold` in `AutomationConfig` and `config.json`; 5 unit tests pass (suite 161 passed); `lineup_icons_dump` wrote nine clean crops to `temp/lineup_icons/` (visually confirmed, no clipped borders) and produced the calibration table below; threshold set to 20.
 - [x] (2026-09-16) M2 — `GameOps::capture_start_page` (LiveGame: settle-and-retry capture), `LineupVerdict`/`LineupGate` in `state.rs`, gate consulted once per invocation in the `ClickingStart` arm before any click, `lineup_mismatch` flag; `FileLineupGate` in `lineup.rs`; `runner.rs` reads `prior_total` before the pre-thread meta write and restores it in the final meta write + outcome on mismatch. Tests: `lineup_gate_runs_once_per_invocation_on_match`, `lineup_mismatch_stops_before_any_click`, `file_gate_saves_then_matches_then_rejects_without_overwriting`; suite 164 passed.
 - [x] (2026-09-16) M3 — `ColumnIcons` + shared `draw_column_labels`/`label_strip_height` in `charts.rs`; `render_live_box_plot_rgba` and `generate_combined_box_plot` take `Option<&ColumnIcons>` (strip grows to fit portraits; text-only path unchanged); `lineup::column_icons_from_page`/`column_icons_for_session`; `LiveChartCache` reloads icons per session (`refresh_icons`) and the right-click copy renders with the same icons; `generate_analysis_for_session` passes the session's icons. Tests `render_live_box_plot_with_icons_grows_label_strip_and_paints_them`, `column_icons_scale_to_target_height_and_strip_alpha`; suite 166 passed. Previews `temp/live_box_plot_preview_icons.png` and `temp/chart_combined_preview_icons.png` visually confirmed (nine faces centred under boxes, small labels beneath).
-- [ ] M4 — Nine-icon strip per session in the resume picker.
-- [ ] M5 — CHANGELOG entry; manual acceptance against the live game (fresh capture, same-lineup resume, changed-lineup block).
+- [x] (2026-09-16) M4 — `src/gui/resume_icons.rs` (`ResumeIconCache`: per-session portrait textures synced every frame from `resumable_sessions`, cleared on rescan; `draw_strip`), threaded read-only through `render_control_panel → render_idle → render_resume_section`; each picker row shows the nine 28 px portraits before the name/count, nothing for legacy sessions. Suite 166 passed.
+- [ ] M5 — Manual acceptance against the live game (fresh capture, same-lineup resume, changed-lineup block; see Validation and Acceptance). CHANGELOG entry is written during the release procedure per the CHANGELOG header ("No Unreleased section"); the drafted text is in Artifacts and Notes.
 
 Use timestamps (UTC) as steps complete, e.g. `- [x] (2026-09-16 14:00Z) M1 done`.
 
@@ -254,6 +254,20 @@ Calibration table for `lineup_match_threshold` (M1, `lineup_icons_dump` on `temp
     min different-idol distance 33.7
 
 Same idol under capture jitter stays under ~6; the closest two different portraits on this page are 33.7 apart. `lineup_match_threshold` defaults to 20.0 (midway). Caveat: this is nine idols from one unit; two very similar card arts of the same idol could land closer — if a false "mismatch"/"match" is ever observed in the field, re-run the dump on that page and adjust.
+
+
+Drafted CHANGELOG entry for the release that ships this plan (paste under the new version heading; the first line doubles as the update hover hint):
+
+    ライブ分布と結果グラフにアイドルの顔アイコンを表示、編成が変わったセッションの再開を防止
+
+    - リハーサル開始画面を各セッションで1回撮影し（start_page.png）、ライブ分布グラフと結果の総合ボックスプロットの列ラベルにアイドルの顔アイコンを表示するようになりました（S1C1 などの表記は小さく残ります）
+    - 「中断したセッションを再開」の一覧に、各セッションの9人の顔アイコンを表示するようになりました
+    - 再開・追加実行のとき、ゲームの編成が前回と異なる場合は、クリックを行う前に「編成が前回のセッションと異なります」と表示して停止するようになりました（別の編成で計測する場合は新しいセッションを開始してください）
+
+    ### English
+    - Each automation invocation captures the rehearsal start page once (first iteration, before the Start click) and saves it as `<session>/start_page.png`; the nine idol portraits cropped from it (`icon_regions` in config) label the live nine-box figure and the combined box-plot PNG, with the `S1C1` text kept small beneath. Sessions without the file keep text labels.
+    - Resume picker shows each session's nine-portrait strip.
+    - Resume/extend compares the fresh start page with the saved one slot by slot (mean |ΔRGB| over a 16×16 downscale, threshold `lineup_match_threshold` = 20); a mismatch stops before any click with 「編成が前回のセッションと異なります」 and restores the session's previous `total` in `run-meta.json`. No override; start a new series instead.
 
 
 ## Interfaces and Dependencies
