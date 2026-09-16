@@ -119,6 +119,39 @@ pub fn slot_name(i: usize) -> String {
     format!("S{}C{}", i / 3 + 1, i % 3 + 1)
 }
 
+/// Crops the nine portraits and scales each to `target_h` pixels tall (aspect
+/// kept), stripping alpha, ready for the chart label strips.
+pub fn column_icons_from_page(
+    page: &Icon,
+    regions: &[RelativeRect; 9],
+    target_h: u32,
+) -> crate::analysis::charts::ColumnIcons {
+    let icons = crop_icons(page, regions);
+    crate::analysis::charts::ColumnIcons(std::array::from_fn(|i| {
+        let icon = &icons[i];
+        if icon.width() == 0 || icon.height() == 0 || target_h == 0 {
+            return (0, 0, Vec::new());
+        }
+        let w = ((icon.width() as f32 * target_h as f32 / icon.height() as f32).round() as u32).max(1);
+        let scaled = image::imageops::resize(icon, w, target_h, FilterType::Triangle);
+        let mut rgb = Vec::with_capacity((w * target_h * 3) as usize);
+        for px in scaled.pixels() {
+            rgb.extend_from_slice(&px.0[..3]);
+        }
+        (w, target_h, rgb)
+    }))
+}
+
+/// Loads a session's `start_page.png` and turns it into chart portraits of
+/// `target_h` px; `None` when the session has no saved start page.
+pub fn column_icons_for_session(
+    session_dir: &Path,
+    regions: &[RelativeRect; 9],
+    target_h: u32,
+) -> Option<crate::analysis::charts::ColumnIcons> {
+    load_start_page(session_dir).map(|page| column_icons_from_page(&page, regions, target_h))
+}
+
 /// User-facing message when a resumed/extended run's lineup differs.
 pub const MISMATCH_MESSAGE: &str = "編成が前回のセッションと異なります";
 
@@ -258,6 +291,20 @@ mod tests {
         assert_eq!(back.dimensions(), (12, 8));
         assert_eq!(back.get_pixel(0, 0), &Rgba([1, 2, 3, 255]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn column_icons_scale_to_target_height_and_strip_alpha() {
+        let colors: [[u8; 3]; 9] = std::array::from_fn(|i| [i as u8 * 25, 100, 7]);
+        let (page, regions) = page_with_slots(colors); // slots are 10×30
+        let icons = column_icons_from_page(&page, &regions, 60);
+        for (i, (w, h, rgb)) in icons.0.iter().enumerate() {
+            assert_eq!(*h, 60);
+            assert_eq!(*w, 20, "aspect 10:30 kept at 60 px tall");
+            assert_eq!(rgb.len(), (w * h * 3) as usize);
+            assert_eq!(&rgb[0..3], &[i as u8 * 25, 100, 7]);
+        }
+        assert_eq!(icons.max_height(), 60);
     }
 
     #[test]

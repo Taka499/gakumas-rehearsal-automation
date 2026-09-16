@@ -1234,6 +1234,7 @@ impl eframe::App for GuiApp {
                                 // re-rendered from the exact stats behind the displayed
                                 // texture (the RGBA buffer is not retained after upload).
                                 let stats = self.live_chart.stats().cloned();
+                                let icons = self.live_chart.icons().cloned();
                                 copyable::copy_on_right_click(
                                     ui,
                                     &resp,
@@ -1243,7 +1244,10 @@ impl eframe::App for GuiApp {
                                         let stats = stats.ok_or_else(|| {
                                             anyhow::anyhow!("live stats not available")
                                         })?;
-                                        crate::analysis::charts::render_live_box_plot_rgba(&stats)
+                                        crate::analysis::charts::render_live_box_plot_rgba(
+                                            &stats,
+                                            icons.as_ref(),
+                                        )
                                     },
                                 );
                             }
