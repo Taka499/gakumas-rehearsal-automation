@@ -6,7 +6,7 @@
 //! GUI calls [`LiveChartCache::update`] once per frame; it re-renders only when
 //! the live buffer grew or [`LiveChartCache::invalidate`] was called.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, TextureHandle};
 
@@ -54,11 +54,12 @@ impl LiveChartCache {
         }
     }
 
-    /// Ensure `icons` reflects the current session's start page. Cheap: runs only
-    /// on a re-render (new data / invalidate), and only touches disk when the
-    /// session changed or no portraits are loaded yet.
-    fn refresh_icons(&mut self) {
-        let session = crate::automation::runner::get_progress().session_path;
+    /// Ensure `icons` reflects `session`'s start page (the GUI passes the session
+    /// the figure is seeded from: the running one, or the newest on launch).
+    /// Cheap: runs only on a re-render (new data / invalidate), and only touches
+    /// disk when the session changed or no portraits are loaded yet.
+    fn refresh_icons(&mut self, session: Option<&Path>) {
+        let session = session.map(Path::to_path_buf);
         if session != self.icons_session || self.icons.is_none() {
             self.icons = session.as_deref().and_then(|dir| {
                 let regions = crate::automation::config::get_config().icon_regions;
@@ -79,7 +80,7 @@ impl LiveChartCache {
     /// preference is on). Flagged rows are excluded from the statistics (kept
     /// in the buffer but not plotted) until verified. Cheap on idle frames
     /// thanks to the row-count guard; only re-renders on a new data point.
-    pub fn update(&mut self, ctx: &egui::Context, enabled: bool) {
+    pub fn update(&mut self, ctx: &egui::Context, enabled: bool, session: Option<&Path>) {
         if !enabled {
             return;
         }
@@ -97,7 +98,7 @@ impl LiveChartCache {
             .collect();
         let excluded = rows.len() - included.len();
         let stats = DataSetStats::from_score_rows(&included);
-        self.refresh_icons();
+        self.refresh_icons(session);
 
         match crate::analysis::charts::render_live_box_plot_rgba(&stats, self.icons.as_ref()) {
             Ok((w, h, rgba)) => {

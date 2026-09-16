@@ -362,7 +362,11 @@ impl GuiApp {
     /// buffer but not plotted) until verified. Cheap on idle frames thanks to the
     /// row-count guard; only re-renders on a new data point.
     fn update_live_chart(&mut self, ctx: &egui::Context) {
-        self.live_chart.update(ctx, self.state.show_live_chart);
+        // `latest_session_path` is the session the figure is seeded from: the
+        // running one during a run, the newest on disk after launch.
+        let session = self.state.latest_session_path.clone();
+        self.live_chart
+            .update(ctx, self.state.show_live_chart, session.as_deref());
         self.resume_icons.sync(ctx, &self.state.resumable_sessions);
     }
 
