@@ -373,4 +373,122 @@ mod e2e_tests {
             mismatches.join("\n")
         );
     }
+
+    /// Acceptance for the 2026-09 official layout fix: the game now shrinks
+    /// the score-row font to fit when a score has seven digits, instead of
+    /// letting the numbers overlap. Six field screenshots captured 2026-09-16
+    /// (one seven-digit score in five of them, a 3,048,901 total in one).
+    /// Every stage must read exactly and come back `Ok` on the first pass —
+    /// the squeezed row needs no repair, retry, or reconstruction.
+    #[test]
+    #[ignore = "requires embedded Tesseract + LFS fixtures; run with --ignored"]
+    fn ocr_shrink_to_fit_e2e() {
+        crate::automation::config::init_config();
+        crate::ocr::ensure_tesseract().expect("extract embedded tesseract");
+        let config = crate::automation::config::get_config();
+        let regions = config.ocr_regions();
+
+        // (path, expected scores for stages 1-3, expected totals for stages 1-3)
+        let cases: [(&str, [[u32; 3]; 3], [u32; 3]); 6] = [
+            (
+                "tests/fixtures/shrink_to_fit_samples/gakumas_20260916_144043.png",
+                [[219787, 1035439, 492676], [256580, 254859, 153139], [358884, 220838, 176316]],
+                [1954989, 715894, 827814],
+            ),
+            (
+                "tests/fixtures/shrink_to_fit_samples/gakumas_20260916_144127.png",
+                [[1089490, 530135, 539739], [193657, 419680, 171961], [183226, 84080, 503427]],
+                [2377262, 869234, 871418],
+            ),
+            (
+                "tests/fixtures/shrink_to_fit_samples/gakumas_20260916_144145.png",
+                [[897530, 337814, 667944], [349914, 294748, 229898], [362351, 184553, 555915]],
+                [2082794, 944542, 1214002],
+            ),
+            (
+                "tests/fixtures/shrink_to_fit_samples/gakumas_20260916_144239.png",
+                [[1314262, 544578, 927209], [146368, 405667, 127780], [289038, 288985, 218925]],
+                [3048901, 760948, 854755],
+            ),
+            (
+                "tests/fixtures/shrink_to_fit_samples/gakumas_20260916_144259.png",
+                [[1254823, 516395, 123774], [328230, 223163, 551473], [268150, 360284, 194625]],
+                [2145956, 1213160, 895115],
+            ),
+            (
+                "tests/fixtures/shrink_to_fit_samples/gakumas_20260916_144402.png",
+                [[604627, 1059468, 602973], [507479, 352470, 309899], [247179, 176304, 183216]],
+                [2478961, 1271343, 656134],
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (path, want_scores, want_totals) in cases {
+            let img = image::open(path)
+                .unwrap_or_else(|e| panic!("open {path}: {e}"))
+                .to_rgba8();
+            let r = ocr_screenshot(&img, &regions)
+                .unwrap_or_else(|e| panic!("ocr {path}: {e}"));
+            for s in 0..3 {
+                println!(
+                    "{path}
+  stage{} scores={:?} total={:?} flag={:?}",
+                    s + 1, r.scores[s], r.totals[s], r.flags[s]
+                );
+                if r.scores[s] != want_scores[s]
+                    || r.totals[s] != Some(want_totals[s])
+                    || r.flags[s] != Recovery::Ok
+                {
+                    failures.push(format!(
+                        "{path} stage{}: got scores={:?} total={:?} flag={:?}, want scores={:?} total={} flag=Ok",
+                        s + 1, r.scores[s], r.totals[s], r.flags[s], want_scores[s], want_totals[s]
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "shrink-to-fit mismatches:
+{}", failures.join("
+"));
+    }
+
+    /// Ad-hoc folder dump, gated on GAKUMAS_OCR_DIR pointing at a folder of
+    /// result-screen PNGs (no ground truth needed). Runs the full pipeline on
+    /// every PNG and prints each stage's scores/total/bonus/flag so the numbers
+    /// can be checked by eye against the screenshots. Used to vet new game-UI
+    /// layouts (e.g. the 2026-09 official "shrink to fit" fix for overlapping
+    /// scores) before trusting them in a live run. Never asserts.
+    #[test]
+    #[ignore = "ad-hoc dump; set GAKUMAS_OCR_DIR and run with --ignored --nocapture"]
+    fn ocr_folder_dump() {
+        let Ok(dir) = std::env::var("GAKUMAS_OCR_DIR") else {
+            println!("GAKUMAS_OCR_DIR not set; skipping");
+            return;
+        };
+        crate::automation::config::init_config();
+        crate::ocr::ensure_tesseract().expect("extract embedded tesseract");
+        let config = crate::automation::config::get_config();
+        let regions = config.ocr_regions();
+
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read GAKUMAS_OCR_DIR")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")))
+            .collect();
+        paths.sort();
+
+        for path in paths {
+            let img = image::open(&path)
+                .unwrap_or_else(|e| panic!("open {}: {e}", path.display()))
+                .to_rgba8();
+            let r = ocr_screenshot(&img, &regions)
+                .unwrap_or_else(|e| panic!("ocr {}: {e}", path.display()));
+            println!("{}", path.display());
+            for s in 0..3 {
+                println!(
+                    "  stage{} scores={:?} total={:?} bonus={:?} flag={:?}",
+                    s + 1, r.scores[s], r.totals[s], r.bonuses[s], r.flags[s]
+                );
+            }
+        }
+    }
 }
