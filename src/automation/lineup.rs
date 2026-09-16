@@ -20,6 +20,7 @@ use image::imageops::FilterType;
 use image::{ImageBuffer, Rgba};
 
 use super::config::RelativeRect;
+use super::state::{LineupGate, LineupVerdict};
 use crate::ocr::preprocess::crop_region;
 
 /// File name of the once-per-session start-page capture inside a session folder.
@@ -118,6 +119,59 @@ pub fn slot_name(i: usize) -> String {
     format!("S{}C{}", i / 3 + 1, i % 3 + 1)
 }
 
+/// User-facing message when a resumed/extended run's lineup differs.
+pub const MISMATCH_MESSAGE: &str = "編成が前回のセッションと異なります";
+
+/// Production [`LineupGate`]: the baseline is `<session>/start_page.png`.
+/// First call in a session without a baseline saves the page (`Saved`);
+/// later invocations compare against it and never overwrite it.
+pub struct FileLineupGate {
+    session_dir: PathBuf,
+    regions: [RelativeRect; 9],
+    threshold: f32,
+}
+
+impl FileLineupGate {
+    pub fn new(session_dir: PathBuf, regions: [RelativeRect; 9], threshold: f32) -> Self {
+        Self { session_dir, regions, threshold }
+    }
+}
+
+impl LineupGate for FileLineupGate {
+    fn check(&mut self, page: &Icon) -> LineupVerdict {
+        match load_start_page(&self.session_dir) {
+            None => {
+                if let Err(e) = save_start_page(&self.session_dir, page) {
+                    // Not fatal for the run: charts fall back to text labels and
+                    // the next invocation simply tries to save again.
+                    crate::log(&format!("Lineup: {}", e));
+                }
+                LineupVerdict::Saved
+            }
+            Some(saved) => {
+                let cmp = compare_lineups(&saved, page, &self.regions, self.threshold);
+                let per_slot: Vec<String> = cmp
+                    .distances
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| format!("{}={:.1}", slot_name(i), d))
+                    .collect();
+                crate::log(&format!(
+                    "Lineup: max distance {:.1} (threshold {:.1}) [{}]",
+                    cmp.max_distance,
+                    self.threshold,
+                    per_slot.join(" ")
+                ));
+                if cmp.matched {
+                    LineupVerdict::Matched
+                } else {
+                    LineupVerdict::Mismatch(MISMATCH_MESSAGE.to_string())
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +257,29 @@ mod tests {
         let back = load_start_page(&dir).expect("saved page loads");
         assert_eq!(back.dimensions(), (12, 8));
         assert_eq!(back.get_pixel(0, 0), &Rgba([1, 2, 3, 255]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_gate_saves_then_matches_then_rejects_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("lineup_gate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let colors: [[u8; 3]; 9] = std::array::from_fn(|i| [i as u8 * 25, 100, 200 - i as u8 * 20]);
+        let (page, regions) = page_with_slots(colors);
+        let mut gate = FileLineupGate::new(dir.clone(), regions, 20.0);
+
+        assert_eq!(gate.check(&page), LineupVerdict::Saved);
+        assert!(start_page_path(&dir).exists());
+        let saved_bytes = std::fs::read(start_page_path(&dir)).unwrap();
+
+        assert_eq!(gate.check(&page), LineupVerdict::Matched);
+
+        let mut changed = colors;
+        changed[7] = [255, 255, 255];
+        let (page2, _) = page_with_slots(changed);
+        assert_eq!(gate.check(&page2), LineupVerdict::Mismatch(MISMATCH_MESSAGE.to_string()));
+        assert_eq!(std::fs::read(start_page_path(&dir)).unwrap(), saved_bytes, "baseline untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

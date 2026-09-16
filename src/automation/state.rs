@@ -21,12 +21,13 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
 
-use crate::automation::config::AutomationConfig;
+use crate::automation::config::{AutomationConfig, RelativeRect};
 use crate::automation::detection::{
     load_reference_histogram, wait_for_loading, wait_for_result,
     wait_for_start_page, ClickRetryInfo, ReferenceImage,
 };
 use crate::automation::input::click_at_relative;
+use crate::automation::lineup::{compare_lineups, Icon};
 use crate::automation::queue::OcrWorkItem;
 use crate::capture::capture_gakumas_to_buffer;
 
@@ -130,8 +131,30 @@ pub trait GameOps {
     fn wait_for_result(&mut self) -> Result<()>;
     /// Capture the result screen as an RGBA image.
     fn capture_result(&mut self) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>>;
+    /// Capture the rehearsal start page (the 開始する screen) as an RGBA image,
+    /// once it has visibly settled. Called once per invocation, on the first
+    /// iteration, after `wait_for_start_page` and before `click_start`.
+    fn capture_start_page(&mut self) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>>;
     /// Has the user requested an abort?
     fn abort_requested(&self) -> bool;
+}
+
+/// Outcome of the once-per-invocation lineup check on the start page.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LineupVerdict {
+    /// No baseline existed; the page was saved as this session's baseline.
+    Saved,
+    /// The page matches the saved baseline.
+    Matched,
+    /// The page differs from the saved baseline; carries the user-facing message.
+    Mismatch(String),
+}
+
+/// The lineup check, injected into the state machine like [`GameOps`] so the
+/// sequencing stays testable without a filesystem. Production:
+/// `automation::lineup::FileLineupGate` (compares against `start_page.png`).
+pub trait LineupGate {
+    fn check(&mut self, page: &Icon) -> LineupVerdict;
 }
 
 /// Production [`GameOps`]: drives the live game window via Windows APIs.
@@ -257,6 +280,33 @@ impl GameOps for LiveGame {
         capture_gakumas_to_buffer(self.hwnd)
     }
 
+    /// `wait_for_start_page` returns as soon as the Start button region matches
+    /// its reference, while the portraits may still be fading/sliding in. Take
+    /// two captures 200 ms apart and accept when the nine icon slots agree;
+    /// after `SETTLE_ATTEMPTS` tries accept the last capture anyway (logged).
+    fn capture_start_page(&mut self) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
+        const SETTLE_ATTEMPTS: u32 = 5;
+        const SETTLE_DELAY: Duration = Duration::from_millis(200);
+        const SETTLE_MAX_DISTANCE: f32 = 2.0;
+        let regions: [RelativeRect; 9] = self.config.icon_regions;
+        let mut prev = capture_gakumas_to_buffer(self.hwnd)?;
+        for attempt in 1..=SETTLE_ATTEMPTS {
+            std::thread::sleep(SETTLE_DELAY);
+            let next = capture_gakumas_to_buffer(self.hwnd)?;
+            let cmp = compare_lineups(&prev, &next, &regions, SETTLE_MAX_DISTANCE);
+            if cmp.matched {
+                return Ok(next);
+            }
+            crate::log(&format!(
+                "Lineup: start page still settling (attempt {}, max distance {:.1})",
+                attempt, cmp.max_distance
+            ));
+            prev = next;
+        }
+        crate::log("Lineup: start page did not settle; using last capture");
+        Ok(prev)
+    }
+
     fn abort_requested(&self) -> bool {
         abort_flag()
     }
@@ -282,6 +332,13 @@ pub struct AutomationContext<G: GameOps> {
     pub start_time: Instant,
     /// Directory for saving screenshots
     pub screenshot_dir: PathBuf,
+    /// Once-per-invocation lineup check (see [`LineupGate`]).
+    gate: Box<dyn LineupGate>,
+    /// True once the start page has been captured and checked this invocation.
+    lineup_checked: bool,
+    /// True when the run stopped because the lineup check returned `Mismatch`.
+    /// The runner uses it to restore the pre-invocation `total` in run-meta.
+    pub lineup_mismatch: bool,
 }
 
 impl<G: GameOps> AutomationContext<G> {
@@ -292,6 +349,7 @@ impl<G: GameOps> AutomationContext<G> {
         start_iteration: u32,
         work_sender: Sender<OcrWorkItem>,
         screenshot_dir: PathBuf,
+        gate: Box<dyn LineupGate>,
     ) -> Self {
         Self {
             state: AutomationState::Idle,
@@ -303,6 +361,9 @@ impl<G: GameOps> AutomationContext<G> {
             work_sender,
             start_time: Instant::now(),
             screenshot_dir,
+            gate,
+            lineup_checked: false,
+            lineup_mismatch: false,
         }
     }
 
@@ -365,6 +426,33 @@ impl<G: GameOps> AutomationContext<G> {
             }
 
             AutomationState::ClickingStart => {
+                // First iteration of this invocation: capture the start page and
+                // run the lineup check BEFORE any click is sent. A mismatch stops
+                // the run here, leaving the session and the game untouched.
+                if !self.lineup_checked {
+                    self.lineup_checked = true;
+                    let page = match self.ops.capture_start_page() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.state = AutomationState::Error(format!(
+                                "Failed to capture start page: {}",
+                                e
+                            ));
+                            return Ok(false);
+                        }
+                    };
+                    match self.gate.check(&page) {
+                        LineupVerdict::Saved => crate::log("Lineup: start page saved as baseline"),
+                        LineupVerdict::Matched => crate::log("Lineup: matches saved baseline"),
+                        LineupVerdict::Mismatch(msg) => {
+                            crate::log(&format!("Lineup: mismatch - {}", msg));
+                            self.lineup_mismatch = true;
+                            self.state = AutomationState::Error(msg);
+                            return Ok(false);
+                        }
+                    }
+                }
+
                 crate::log(&format!(
                     "Iteration {}/{}: Clicking Start button",
                     self.current_iteration, self.max_iterations
@@ -588,6 +676,8 @@ mod tests {
     use super::*;
     use crate::automation::queue::create_work_queue;
     use std::collections::VecDeque;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::Arc;
 
     #[test]
     fn test_state_display() {
@@ -683,8 +773,33 @@ mod tests {
             self.calls.push("capture".into());
             Ok(ImageBuffer::new(1, 1))
         }
+        fn capture_start_page(&mut self) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
+            self.calls.push("capture_start_page".into());
+            Ok(ImageBuffer::new(1, 1))
+        }
         fn abort_requested(&self) -> bool {
             self.abort
+        }
+    }
+
+    /// Scripted [`LineupGate`]: returns a fixed verdict and counts calls through
+    /// a shared counter so tests can assert on it after the boxed gate is consumed.
+    struct MockGate {
+        verdict: LineupVerdict,
+        calls: Arc<AtomicU32>,
+    }
+
+    impl MockGate {
+        fn new(verdict: LineupVerdict) -> (Box<dyn LineupGate>, Arc<AtomicU32>) {
+            let calls = Arc::new(AtomicU32::new(0));
+            (Box::new(Self { verdict, calls: calls.clone() }), calls)
+        }
+    }
+
+    impl LineupGate for MockGate {
+        fn check(&mut self, _page: &Icon) -> LineupVerdict {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.verdict.clone()
         }
     }
 
@@ -694,6 +809,16 @@ mod tests {
         max_iterations: u32,
         start_iteration: u32,
     ) -> AutomationContext<MockGame> {
+        let (gate, _) = MockGate::new(LineupVerdict::Saved);
+        run_to_end_with_gate(mock, max_iterations, start_iteration, gate)
+    }
+
+    fn run_to_end_with_gate(
+        mock: MockGame,
+        max_iterations: u32,
+        start_iteration: u32,
+        gate: Box<dyn LineupGate>,
+    ) -> AutomationContext<MockGame> {
         let (sender, _receiver) = create_work_queue();
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = AutomationContext::new(
@@ -702,6 +827,7 @@ mod tests {
             start_iteration,
             sender,
             dir.path().to_path_buf(),
+            gate,
         );
         // The dir must outlive the loop (screenshots are saved into it).
         while ctx.step().unwrap() {}
@@ -717,8 +843,10 @@ mod tests {
         assert_eq!(
             ctx.ops.calls,
             vec![
-                // Iteration 1: first iteration of the run never retries End.
+                // Iteration 1: first iteration of the run never retries End, and
+                // is the only one that captures the start page (lineup check).
                 "wait_start_page(false)",
+                "capture_start_page",
                 "click_start",
                 "wait_loading",
                 "click_skip",
@@ -794,6 +922,40 @@ mod tests {
         assert_eq!(
             ctx.state,
             AutomationState::Error("Game window closed".to_string())
+        );
+    }
+
+    #[test]
+    fn lineup_gate_runs_once_per_invocation_on_match() {
+        // Resume 2..=3 with a matching baseline: gate consulted exactly once,
+        // start page captured exactly once, both iterations click Start.
+        let (gate, calls) = MockGate::new(LineupVerdict::Matched);
+        let ctx = run_to_end_with_gate(MockGame::new(), 3, 2, gate);
+        assert_eq!(ctx.state, AutomationState::Complete);
+        assert!(!ctx.lineup_mismatch);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let captures = ctx.ops.calls.iter().filter(|c| *c == "capture_start_page").count();
+        assert_eq!(captures, 1);
+        let starts = ctx.ops.calls.iter().filter(|c| *c == "click_start").count();
+        assert_eq!(starts, 2);
+        // Capture precedes the first click.
+        let cap_idx = ctx.ops.calls.iter().position(|c| c == "capture_start_page").unwrap();
+        let start_idx = ctx.ops.calls.iter().position(|c| c == "click_start").unwrap();
+        assert!(cap_idx < start_idx);
+    }
+
+    #[test]
+    fn lineup_mismatch_stops_before_any_click() {
+        let (gate, calls) = MockGate::new(LineupVerdict::Mismatch("lineup differs".into()));
+        let ctx = run_to_end_with_gate(MockGame::new(), 4, 3, gate);
+        assert_eq!(ctx.state, AutomationState::Error("lineup differs".into()));
+        assert!(ctx.lineup_mismatch);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ctx.completed_iterations, 2, "no run was added");
+        assert_eq!(
+            ctx.ops.calls,
+            vec!["wait_start_page(false)", "capture_start_page"],
+            "nothing clicked after the mismatch"
         );
     }
 }

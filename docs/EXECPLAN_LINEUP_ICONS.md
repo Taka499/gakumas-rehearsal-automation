@@ -25,7 +25,7 @@ Terms used throughout. A **session** is one folder `output/YYYYMMDD_HHMMSS/` hol
 
 - [x] (2026-09-16) Design interview held; decisions recorded in the Decision Log; this plan drafted. Icon-slot geometry measured from `temp/sample_start_page.png` (see Artifacts and Notes).
 - [x] (2026-09-16) M1 — `src/automation/lineup.rs` (crop/distance/compare/save/load, `slot_name`), `icon_regions` + `lineup_match_threshold` in `AutomationConfig` and `config.json`; 5 unit tests pass (suite 161 passed); `lineup_icons_dump` wrote nine clean crops to `temp/lineup_icons/` (visually confirmed, no clipped borders) and produced the calibration table below; threshold set to 20.
-- [ ] M2 — Capture and lineup gate in the state machine (`GameOps::capture_start_page`, `LineupGate` trait, `ClickingStart` arm), meta-total restore on mismatch in `runner.rs`; mock-driven tests for fresh/save, resume/match, resume/mismatch.
+- [x] (2026-09-16) M2 — `GameOps::capture_start_page` (LiveGame: settle-and-retry capture), `LineupVerdict`/`LineupGate` in `state.rs`, gate consulted once per invocation in the `ClickingStart` arm before any click, `lineup_mismatch` flag; `FileLineupGate` in `lineup.rs`; `runner.rs` reads `prior_total` before the pre-thread meta write and restores it in the final meta write + outcome on mismatch. Tests: `lineup_gate_runs_once_per_invocation_on_match`, `lineup_mismatch_stops_before_any_click`, `file_gate_saves_then_matches_then_rejects_without_overwriting`; suite 164 passed.
 - [ ] M3 — Icons in the live figure (`render_live_box_plot_rgba`) and the final combined chart (`generate_combined_box_plot`); text fallback; `live_chart.rs` loads icons per session.
 - [ ] M4 — Nine-icon strip per session in the resume picker.
 - [ ] M5 — CHANGELOG entry; manual acceptance against the live game (fresh capture, same-lineup resume, changed-lineup block).
@@ -75,7 +75,7 @@ Use timestamps (UTC) as steps complete, e.g. `- [x] (2026-09-16 14:00Z) M1 done`
   Rationale: The game lays the start page out at fixed proportions, so relative rects work at any window size exactly as the OCR regions do; a wizard step for nine boxes is heavy for a purely cosmetic surface, and the config file remains the escape hatch.
   Date/Author: 2026-09-16 / agent.
 
-- Decision (implementation): the start page is captured with a short settle: capture, wait 200 ms, capture again, and accept only when the two captures' nine icons are within a tiny distance of each other; retry up to 5 times, then accept the last capture anyway (logged).
+- Decision (implementation): the start page is captured with a short settle: capture, wait 200 ms, capture again, and accept only when the two captures' nine icons are within a tiny distance (2.0) of each other; retry up to 5 times, then accept the last capture anyway (logged). The settle lives inside `LiveGame::capture_start_page`, not in the state machine, so `AutomationContext` calls `capture_start_page` exactly once and the mock needs no timing.
   Rationale: `wait_for_start_page` returns as soon as the Start button region matches its reference; the portraits may still be fading or sliding in at that instant. A stability check costs under a second once per invocation and avoids saving a half-faded baseline that would fail every later comparison.
   Date/Author: 2026-09-16 / agent.
 

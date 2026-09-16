@@ -15,6 +15,7 @@ use crate::automation::config::get_config;
 use crate::automation::csv_writer::init_csv;
 use crate::automation::ocr_worker::run_ocr_worker;
 use crate::automation::queue::create_work_queue;
+use crate::automation::lineup::FileLineupGate;
 use crate::automation::state::{reset_abort_flag, AutomationContext, AutomationState, LiveGame};
 use crate::capture::find_gakumas_window;
 
@@ -308,6 +309,15 @@ fn start_automation_inner(
         p.state_desc = (if is_resume { "再開中..." } else { "開始中..." }).to_string();
     });
 
+    // Remember the pre-invocation total: if the lineup check refuses to continue
+    // this session (resume/extend), the final meta write restores it so the
+    // session stays exactly as resumable/extendable as before.
+    let prior_total: Option<u32> = if is_resume {
+        crate::automation::session_meta::read_meta(&session_dir).map(|m| m.total)
+    } else {
+        None
+    };
+
     // Record metadata so this run can be discovered/resumed later (M1 module).
     crate::automation::session_meta::write_meta(
         &session_dir,
@@ -344,7 +354,9 @@ fn start_automation_inner(
     thread::spawn(move || {
         // Reconstruct HWND from raw pointer value
         let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void);
-        run_automation_loop(hwnd, config, iterations, start_iteration, screenshot_dir, csv_path);
+        run_automation_loop(
+            hwnd, config, iterations, start_iteration, screenshot_dir, csv_path, prior_total,
+        );
         AUTOMATION_RUNNING.store(false, Ordering::SeqCst);
         crate::log("Automation thread finished");
     });
@@ -360,6 +372,7 @@ fn run_automation_loop(
     start_iteration: u32,
     screenshot_dir: PathBuf,
     csv_path: PathBuf,
+    prior_total: Option<u32>,
 ) {
     // Create work queue
     let (sender, receiver) = create_work_queue();
@@ -371,10 +384,21 @@ fn run_automation_loop(
         run_ocr_worker(receiver, csv_path_clone, regions);
     });
 
-    // Create and run state machine, driving the live game window.
+    // Create and run state machine, driving the live game window. The lineup
+    // gate compares the start page against <session>/start_page.png (or saves
+    // it on a session's first invocation).
+    let session_dir = screenshot_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| screenshot_dir.clone());
+    let gate = FileLineupGate::new(
+        session_dir,
+        config.icon_regions,
+        config.lineup_match_threshold,
+    );
     let game = LiveGame::new(hwnd, config);
     let mut ctx = AutomationContext::new(
-        game, max_iterations, start_iteration, sender, screenshot_dir,
+        game, max_iterations, start_iteration, sender, screenshot_dir, Box::new(gate),
     );
 
     // Run state machine until complete
@@ -404,6 +428,13 @@ fn run_automation_loop(
     // counts runs that actually captured a result, so the GUI can report exactly
     // how far the automation got when it stops early.
     let completed = ctx.completed_iterations;
+    // A lineup mismatch never ran anything: report and persist the total this
+    // session had before the invocation, not the bumped one.
+    let max_iterations = if ctx.lineup_mismatch {
+        prior_total.unwrap_or(max_iterations)
+    } else {
+        max_iterations
+    };
     let outcome = match &ctx.state {
         AutomationState::Complete => {
             crate::log(&format!(
