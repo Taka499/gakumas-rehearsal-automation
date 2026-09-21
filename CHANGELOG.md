@@ -12,6 +12,19 @@ Format (per docs/EXECPLAN_CHANGELOG_AND_JP_NOTES.md):
 
 # 更新履歴 / Changelog
 
+## v0.11.0 — 2026-09-21
+
+ライブ分布と結果グラフにアイドルの顔アイコンを表示、編成が変わったセッションの再開を防止
+
+- リハーサル開始画面を各セッションで1回撮影し（start_page.png）、ライブ分布グラフと結果の総合ボックスプロットの列ラベルにアイドルの顔アイコンを表示するようになりました（S1C1 などの表記は小さく残ります）
+- 「中断したセッションを再開」の一覧に、各セッションの9人の顔アイコンを表示するようになりました
+- 再開・追加実行のとき、ゲームの編成が前回と異なる場合は、クリックを行う前に「編成が前回のセッションと異なります」と表示して停止するようになりました（別の編成で計測する場合は新しいセッションを開始してください）
+
+### English
+- Each automation invocation captures the rehearsal start page once (first iteration, before the Start click) and saves it as `<session>/start_page.png`; the nine idol portraits cropped from it (`icon_regions` in config) label the live nine-box figure and the combined box-plot PNG, with the `S1C1` text kept small beneath. Sessions without the file keep text labels.
+- Resume picker shows each session's nine-portrait strip.
+- Resume/extend compares the fresh start page with the saved one slot by slot (mean |ΔRGB| over a 16×16 downscale, threshold `lineup_match_threshold` = 20); a mismatch stops before any click with 「編成が前回のセッションと異なります」 and restores the session's previous `total` in `run-meta.json`. No override; start a new series instead.
+
 ## v0.10.2 — 2026-09-11
 
 結果確認画面の検索フィルターの不具合を修正
