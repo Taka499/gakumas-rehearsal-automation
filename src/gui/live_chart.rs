@@ -6,8 +6,11 @@
 //! GUI calls [`LiveChartCache::update`] once per frame; it re-renders only when
 //! the live buffer grew or [`LiveChartCache::invalidate`] was called.
 
+use std::path::{Path, PathBuf};
+
 use eframe::egui::{self, TextureHandle};
 
+use crate::analysis::charts::ColumnIcons;
 use crate::analysis::statistics::DataSetStats;
 
 /// Cached live distribution figure. Lives on `GuiApp` (not `GuiState`) because
@@ -28,6 +31,13 @@ pub struct LiveChartCache {
     /// (which can change values or flags without changing the row count) are
     /// reflected.
     dirty: bool,
+    /// Portraits cropped from the current session's `start_page.png`, used as
+    /// column labels; `None` when that session has no saved start page (text
+    /// labels are drawn instead). Reloaded when the session changes or when the
+    /// file appears after a run started.
+    icons: Option<ColumnIcons>,
+    /// Session folder `icons` was loaded from.
+    icons_session: Option<PathBuf>,
 }
 
 impl LiveChartCache {
@@ -39,6 +49,27 @@ impl LiveChartCache {
             total: 0,
             excluded: 0,
             dirty: false,
+            icons: None,
+            icons_session: None,
+        }
+    }
+
+    /// Ensure `icons` reflects `session`'s start page (the GUI passes the session
+    /// the figure is seeded from: the running one, or the newest on launch).
+    /// Cheap: runs only on a re-render (new data / invalidate), and only touches
+    /// disk when the session changed or no portraits are loaded yet.
+    fn refresh_icons(&mut self, session: Option<&Path>) {
+        let session = session.map(Path::to_path_buf);
+        if session != self.icons_session || self.icons.is_none() {
+            self.icons = session.as_deref().and_then(|dir| {
+                let regions = crate::automation::config::get_config().icon_regions;
+                crate::automation::lineup::column_icons_for_session(
+                    dir,
+                    &regions,
+                    crate::analysis::charts::LIVE_ICON_HEIGHT,
+                )
+            });
+            self.icons_session = session;
         }
     }
 
@@ -49,7 +80,7 @@ impl LiveChartCache {
     /// preference is on). Flagged rows are excluded from the statistics (kept
     /// in the buffer but not plotted) until verified. Cheap on idle frames
     /// thanks to the row-count guard; only re-renders on a new data point.
-    pub fn update(&mut self, ctx: &egui::Context, enabled: bool) {
+    pub fn update(&mut self, ctx: &egui::Context, enabled: bool, session: Option<&Path>) {
         if !enabled {
             return;
         }
@@ -67,8 +98,9 @@ impl LiveChartCache {
             .collect();
         let excluded = rows.len() - included.len();
         let stats = DataSetStats::from_score_rows(&included);
+        self.refresh_icons(session);
 
-        match crate::analysis::charts::render_live_box_plot_rgba(&stats) {
+        match crate::analysis::charts::render_live_box_plot_rgba(&stats, self.icons.as_ref()) {
             Ok((w, h, rgba)) => {
                 let color =
                     egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
@@ -94,6 +126,11 @@ impl LiveChartCache {
 
     pub fn texture(&self) -> Option<&TextureHandle> {
         self.tex.as_ref()
+    }
+
+    /// Portraits behind the current figure (for the native-resolution copy).
+    pub fn icons(&self) -> Option<&ColumnIcons> {
+        self.icons.as_ref()
     }
 
     pub fn stats(&self) -> Option<&DataSetStats> {

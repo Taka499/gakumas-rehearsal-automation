@@ -69,8 +69,15 @@ pub fn generate_analysis_for_session(session_dir: &Path) -> Result<(Vec<PathBuf>
     let mut chart_paths = charts::generate_all_charts(&data, &stats, &charts_dir, &config)?;
     crate::log(&format!("Generated {} per-column charts", chart_paths.len()));
 
-    // Generate combined box plot
-    charts::generate_combined_box_plot(&stats, &combined_chart_path, &config)?;
+    // Generate combined box plot, labelled with the session's idol portraits when
+    // its start page was captured (sessions predating that fall back to text).
+    let regions = crate::automation::config::get_config().icon_regions;
+    let icons = crate::automation::lineup::column_icons_for_session(
+        session_dir,
+        &regions,
+        charts::COMBINED_ICON_HEIGHT,
+    );
+    charts::generate_combined_box_plot(&stats, &combined_chart_path, &config, icons.as_ref())?;
     chart_paths.push(combined_chart_path.clone());
     crate::log(&format!(
         "Generated combined box plot: {}",
@@ -136,7 +143,7 @@ pub fn generate_analysis() -> Result<(Vec<PathBuf>, PathBuf)> {
 
     // Generate charts
     let mut chart_paths = charts::generate_all_charts(&data, &stats, &output_dir, &config)?;
-    charts::generate_combined_box_plot(&stats, &combined_chart_path, &config)?;
+    charts::generate_combined_box_plot(&stats, &combined_chart_path, &config, None)?;
     chart_paths.push(combined_chart_path.clone());
 
     // Export JSON

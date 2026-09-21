@@ -10,6 +10,7 @@ pub mod config;
 pub mod csv_writer;
 pub mod detection;
 pub mod input;
+pub mod lineup;
 pub mod ocr_worker;
 pub mod queue;
 pub mod results_edit;

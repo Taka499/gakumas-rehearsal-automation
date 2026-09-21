@@ -195,6 +195,17 @@ pub struct AutomationConfig {
     /// badge sits under whichever column has the largest score.
     #[serde(default = "default_bonus_regions")]
     pub bonus_regions: [RelativeRect; 3],
+    /// The nine idol-portrait slots on the rehearsal *start* page (the screen
+    /// with the 開始する button), row-major: stage 1 cols 1..3, stage 2, stage 3
+    /// (index = stage*3 + col, same order as the CSV score columns). Cropped
+    /// from the once-per-session `start_page.png` to label charts and to
+    /// fingerprint the lineup on resume (`automation::lineup`).
+    #[serde(default = "default_icon_regions")]
+    pub icon_regions: [RelativeRect; 9],
+    /// Max per-slot icon distance (mean |ΔRGB| over a 16×16 downscale, 0–255)
+    /// for a resumed/extended run's start page to count as the same lineup.
+    #[serde(default = "default_lineup_match_threshold")]
+    pub lineup_match_threshold: f32,
     /// Brightness threshold for binarizing the stage-total crop (white text).
     #[serde(default = "default_total_threshold")]
     pub total_threshold: u8,
@@ -243,6 +254,30 @@ fn default_bonus_regions() -> [RelativeRect; 3] {
 
 fn default_ocr_threshold() -> u8 {
     190
+}
+
+fn default_icon_regions() -> [RelativeRect; 9] {
+    // Measured on temp/sample_start_page.png (721×1281): card boxes at
+    // x = 314–404 / 410–500 / 506–596, y = 559–676 / 731–848 / 906–1024,
+    // inset 4 px to skip the rounded border.
+    const XS: [f32; 3] = [0.441, 0.574, 0.707];
+    const YS: [f32; 3] = [0.4395, 0.5738, 0.7104];
+    const W: f32 = 0.114;
+    const H: f32 = 0.085;
+    let mut out = [RelativeRect::default(); 9];
+    for stage in 0..3 {
+        for col in 0..3 {
+            out[stage * 3 + col] = RelativeRect { x: XS[col], y: YS[stage], width: W, height: H };
+        }
+    }
+    out
+}
+
+fn default_lineup_match_threshold() -> f32 {
+    // Calibrated on temp/sample_start_page.png (docs/EXECPLAN_LINEUP_ICONS.md,
+    // Artifacts): same-idol capture jitter (1 px shift, JPEG re-encode) peaks
+    // at 6.3; the closest pair of *different* idols is 33.7. 20 sits midway.
+    20.0
 }
 
 fn default_total_threshold() -> u8 {
@@ -344,6 +379,8 @@ impl Default for AutomationConfig {
             review_crop_adjust: default_review_crop_adjust(),
             total_regions: default_total_regions(),
             bonus_regions: default_bonus_regions(),
+            icon_regions: default_icon_regions(),
+            lineup_match_threshold: default_lineup_match_threshold(),
             total_threshold: default_total_threshold(),
             bonus_blue_min: default_bonus_blue_min(),
             bonus_br_margin: default_bonus_br_margin(),

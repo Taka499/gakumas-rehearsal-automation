@@ -7,6 +7,7 @@ pub(crate) mod clipboard;
 pub(crate) mod copyable;
 mod live_chart;
 pub mod render;
+mod resume_icons;
 mod review;
 pub mod state;
 
@@ -29,6 +30,7 @@ use crate::automation::state::request_abort;
 
 use copyable::CopyToast;
 use live_chart::LiveChartCache;
+use resume_icons::ResumeIconCache;
 use review::ReviewController;
 use state::{AutomationStatus, GuiState, UpdateUiState};
 
@@ -125,6 +127,8 @@ pub struct GuiApp {
     /// Cached live distribution figure (texture + stats + counts + change
     /// detection), owned together so the pieces can never drift apart.
     live_chart: LiveChartCache,
+    /// Idol-portrait strips for the resume picker, one per listed session.
+    resume_icons: ResumeIconCache,
     /// The OCR review/edit window's controller (open/preview/save lifecycle).
     review: ReviewController,
     /// The single shared slot for the right-click-copy fade notice; painted
@@ -197,6 +201,7 @@ impl GuiApp {
             guide_images: [None, None],
             images_loaded: false,
             live_chart: LiveChartCache::new(),
+            resume_icons: ResumeIconCache::new(),
             review: ReviewController::new(),
             copy_toast: None,
             show_changelog: false,
@@ -357,7 +362,12 @@ impl GuiApp {
     /// buffer but not plotted) until verified. Cheap on idle frames thanks to the
     /// row-count guard; only re-renders on a new data point.
     fn update_live_chart(&mut self, ctx: &egui::Context) {
-        self.live_chart.update(ctx, self.state.show_live_chart);
+        // `latest_session_path` is the session the figure is seeded from: the
+        // running one during a run, the newest on disk after launch.
+        let session = self.state.latest_session_path.clone();
+        self.live_chart
+            .update(ctx, self.state.show_live_chart, session.as_deref());
+        self.resume_icons.sync(ctx, &self.state.resumable_sessions);
     }
 
     /// Update automation status by polling the automation runner.
@@ -581,6 +591,9 @@ impl GuiApp {
         let dir = crate::paths::get_output_dir();
         self.state.resumable_sessions =
             crate::automation::session_meta::list_resumable(&dir);
+        // Re-read portrait strips on the next frame (a session may have gained
+        // its start page since it was last listed).
+        self.resume_icons.clear();
         // Keep selection valid; default to the newest when none chosen.
         match self.state.selected_resume {
             Some(i) if i >= self.state.resumable_sessions.len() => {
@@ -1234,6 +1247,7 @@ impl eframe::App for GuiApp {
                                 // re-rendered from the exact stats behind the displayed
                                 // texture (the RGBA buffer is not retained after upload).
                                 let stats = self.live_chart.stats().cloned();
+                                let icons = self.live_chart.icons().cloned();
                                 copyable::copy_on_right_click(
                                     ui,
                                     &resp,
@@ -1243,7 +1257,10 @@ impl eframe::App for GuiApp {
                                         let stats = stats.ok_or_else(|| {
                                             anyhow::anyhow!("live stats not available")
                                         })?;
-                                        crate::analysis::charts::render_live_box_plot_rgba(&stats)
+                                        crate::analysis::charts::render_live_box_plot_rgba(
+                                            &stats,
+                                            icons.as_ref(),
+                                        )
                                     },
                                 );
                             }
@@ -1260,7 +1277,8 @@ impl eframe::App for GuiApp {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let actions = render::render_control_panel(ui, &mut self.state);
+                    let actions =
+                        render::render_control_panel(ui, &mut self.state, &self.resume_icons);
                     if actions.start { self.handle_start(); }
                     if actions.stop { self.handle_stop(); }
                     if actions.continue_run { self.handle_continue(); }
