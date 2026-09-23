@@ -9,7 +9,7 @@ When writing complex features or significant refactors, use an ExecPlan (as desc
 When working on execution plans (ExecPlans), always read the full plan document completely before beginning any implementation or summarization. Confirm understanding by listing all milestones/phases before proceeding.
 
 Active ExecPlans (keep their `Progress` sections current; each is self-contained):
-- (none — all shipped plans are closed; start new work by drafting a plan per `docs/PLANS.md` and listing it here)
+- `docs/EXECPLAN_SETTINGS_TAB_TIMING.md` — 設定 tab exposing the four timing values (`loading_timeout_ms`, `result_timeout_ms`, `capture_delay_ms`, `max_click_retries`) with explicit save into `config.json`, plus Japanese timeout messages pointing at the tab (feedback issue `tia-tools/feedback#7`; designed 2026-09-24, not started).
 
 Completed ExecPlans (immutable history — one line each; full context, decisions, and evidence live in the plan file, durable rules in the ADRs and module notes below):
 - `docs/EXECPLAN_RESUME_AUTOMATION.md` — resume an interrupted automation run into its session folder (committed d968a4a; acceptance passed).
