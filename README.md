@@ -19,6 +19,8 @@
 4. `screenshots/` フォルダに `gakumas_YYYYMMDD_HHMMSS.png` として保存される
 5. 終了するにはトレイアイコンを右クリック → Exit
 
+画面上部の「設定」タブで、自動実行の待ち時間（読み込み待ちタイムアウト、結果画面待ちタイムアウト、結果撮影までの待ち時間、クリック再試行回数）を変更できます。「保存」を押すと `config.json` に保存され、次回の開始・続行・追加実行から適用されます（実行中は変更できません）。同じ値は `config.json` を直接編集しても変更できます。
+
 ## フォルダ構成
 
 ```
@@ -78,6 +80,8 @@ Screenshot tool for capturing the client area of Gakuen iDOLM@STER (gakumas.exe)
 3. With the game running, press `Ctrl+Shift+S`
 4. Screenshot is saved as `gakumas_YYYYMMDD_HHMMSS.png` in the `screenshots/` folder
 5. To exit, right-click the tray icon → Exit
+
+The 設定 (Settings) tab at the top of the window edits the automation wait times: the loading-wait timeout, the result-page timeout, the pause before the result screenshot, and the click retry count. 保存 (Save) writes them to `config.json`; they apply from the next start/continue/extend (the controls are disabled while a series runs). The same values can also be edited directly in `config.json`.
 
 ## Folder Structure
 

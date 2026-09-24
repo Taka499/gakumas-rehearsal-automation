@@ -739,7 +739,7 @@ fn draw_stage_crop(
         }
     };
     let cfg = crate::automation::get_config();
-    let crop = crate::automation::review_crop_rect(cfg, stage);
+    let crop = crate::automation::review_crop_rect(&cfg, stage);
     if crop.width <= 0.0 || crop.height <= 0.0 {
         return;
     }

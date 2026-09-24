@@ -620,7 +620,7 @@ pub fn show_preview_once() -> Result<()> {
 
     log("Capturing screenshot for preview...");
     let screenshot = capture_gakumas_to_buffer(game_hwnd)?;
-    let preview = render_preview(&screenshot, config);
+    let preview = render_preview(&screenshot, &config);
     show_preview(&preview, "regions_preview.png")?;
     log("Preview opened: regions_preview.png");
 
