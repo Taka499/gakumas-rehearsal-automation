@@ -12,6 +12,17 @@ Format (per docs/EXECPLAN_CHANGELOG_AND_JP_NOTES.md):
 
 # 更新履歴 / Changelog
 
+## v0.12.0 — 2026-09-24
+
+設定タブを追加し、読み込み待ちなどの待ち時間を画面から変更できるようにしました
+
+- 画面上部に「実行」「設定」のタブを追加しました。「設定」タブで、読み込み待ちタイムアウト（開始ボタン・スキップボタンが押せるようになるまで）、結果画面待ちタイムアウト、結果撮影までの待ち時間、クリック再試行回数を変更できます（「保存」を押すと config.json に保存され、次回の開始・続行・追加実行から適用されます）
+- 待ち時間がタイムアウトして停止したとき、どの待ち時間を超えたかと、設定タブで延ばせることをメッセージで案内するようになりました
+
+### English
+- New header tab strip (実行 / 設定). The 設定 tab edits `loading_timeout_ms`, `result_timeout_ms`, `capture_delay_ms` and `max_click_retries` (timeouts in whole seconds, 5–300; delay 0–5000 ms; retries 0–10) with an explicit 保存 that writes `config.json` first and then updates the in-memory config; controls are disabled while a series runs and changes apply from the next invocation. Saving is refused when `config.json` exists but failed to parse at launch.
+- Wait timeouts are now a typed `WaitTimeout`; the state machine renders them as a Japanese status naming the tripped limit and the 設定 field that raises it. Aborts and other errors are unchanged.
+
 ## v0.11.0 — 2026-09-21
 
 ライブ分布と結果グラフにアイドルの顔アイコンを表示、編成が変わったセッションの再開を防止
