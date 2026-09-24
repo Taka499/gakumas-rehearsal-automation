@@ -76,14 +76,13 @@ This procedure publishes a public GitHub release, which is outward-facing and ha
        sha256sum gakumas-rehearsal-automation-vX.Y.Z.zip | awk '{print $1}' > gakumas-rehearsal-automation-vX.Y.Z.zip.sha256
        cat gakumas-rehearsal-automation-vX.Y.Z.zip.sha256   # 64 hex chars
 
-9a. **Sign the zip** (mandatory — the updater rejects unsigned or mismatched downloads). Prompts for the key password; the developer must run this, not an agent shell:
+9a. **Sign the zip** (mandatory — the updater rejects unsigned or mismatched downloads). The sign command prompts for the key password, so it can NEVER run from an agent shell and NEVER via the `! <command>` prefix (the prompt cannot be answered there; an interrupted attempt leaves a ZERO-BYTE `.minisig` — delete it before retrying). Hand the developer a **PowerShell** command to run in their own terminal from the repo root — PowerShell syntax (`$env:USERPROFILE`, no `$(...)` substitutions), the public key inlined as a literal. First read the key: `grep -oP '"\KRW[^"]+' src/update/endpoints.rs | head -1` (extract ONLY the base64 between the quotes — a bare `RW\S+` grabs the trailing `";` and fails base64 decode), then give:
 
-       rsign sign -s "$HOME/.minisign/gakumas.key" -x gakumas-rehearsal-automation-vX.Y.Z.zip.minisig gakumas-rehearsal-automation-vX.Y.Z.zip
-       # verify against the PUBLIC key embedded in the binary before publishing.
-       # Extract ONLY the base64 between the quotes (a bare `RW\S+` grabs the
-       # trailing `";` and fails base64 decode):
-       rsign verify -P "$(grep -oP '"\KRW[^"]+' src/update/endpoints.rs | head -1)" -x gakumas-rehearsal-automation-vX.Y.Z.zip.minisig gakumas-rehearsal-automation-vX.Y.Z.zip
+       rsign sign -s "$env:USERPROFILE\.minisign\gakumas.key" -x gakumas-rehearsal-automation-vX.Y.Z.zip.minisig gakumas-rehearsal-automation-vX.Y.Z.zip
+       rsign verify -P "<public key literal>" -x gakumas-rehearsal-automation-vX.Y.Z.zip.minisig gakumas-rehearsal-automation-vX.Y.Z.zip
        # -> "Signature and comment signature verified"
+
+   Wait for the developer to report the verify line, then re-run the `rsign verify` yourself (it needs no password) before publishing; do not proceed on the report alone.
 
 10. **Privacy scrub.** The artifacts must contain no identifying strings. Expect `0` from both (any hit → STOP and investigate before publishing):
 
