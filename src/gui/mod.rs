@@ -9,6 +9,7 @@ mod live_chart;
 pub mod render;
 mod resume_icons;
 mod review;
+mod settings;
 pub mod state;
 
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -42,6 +43,16 @@ enum UpdateMsg {
     UpdateAvailable(crate::update::UpdateInfo),
     /// download_and_install finished (`Err` carries the display message).
     InstallDone(Result<(), String>),
+}
+
+/// Which page the header tab strip shows. Always `Run` at launch; not
+/// persisted (per `docs/EXECPLAN_SETTINGS_TAB_TIMING.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainTab {
+    /// The automation screen: guide image, live chart, control panel.
+    Run,
+    /// The 設定 page (timing values), drawn alone in the body.
+    Settings,
 }
 
 /// Menu item IDs for tray menu
@@ -136,6 +147,10 @@ pub struct GuiApp {
     copy_toast: Option<CopyToast>,
     /// Whether the 更新履歴 (release history) window is shown. Not persisted.
     show_changelog: bool,
+    /// Selected header tab (実行 / 設定).
+    tab: MainTab,
+    /// The 設定 tab's edit/saved copies of the timing values and its notices.
+    settings: settings::SettingsPage,
     /// Whether the window is currently expanded to make room for the live plot
     /// side panel. Used to resize once on show/hide rather than every frame.
     live_chart_expanded: bool,
@@ -205,6 +220,10 @@ impl GuiApp {
             review: ReviewController::new(),
             copy_toast: None,
             show_changelog: false,
+            tab: MainTab::Run,
+            // The guard returned by get_config() is a temporary here and drops
+            // at the end of the statement.
+            settings: settings::SettingsPage::new(&crate::automation::get_config()),
             // Seed to match the persisted preference so the initial viewport size
             // (chosen in run_gui) is not resized on the first frame.
             live_chart_expanded: settings.show_live_chart,
@@ -1048,6 +1067,9 @@ impl eframe::App for GuiApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
             }
         }
+        if self.settings.tick_toast() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
 
         // Rebuild the live distribution figure when new iteration data has arrived.
         self.update_live_chart(ctx);
@@ -1123,6 +1145,13 @@ impl eframe::App for GuiApp {
                 .small()
                 .weak(),
             );
+            // Tab strip (実行 / 設定). `self.tab` is a plain field, so mutating it
+            // here does not conflict with the status match below.
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, MainTab::Run, "実行");
+                ui.selectable_value(&mut self.tab, MainTab::Settings, "設定");
+            });
             match &self.state.update {
                 UpdateUiState::Idle => {}
                 UpdateUiState::Available(info) => {
@@ -1199,99 +1228,126 @@ impl eframe::App for GuiApp {
         self.render_feedback_window(ctx);
         changelog::show_window(ctx, &mut self.show_changelog);
 
-        // Left: the rehearsal-page guide image (fixed width).
-        egui::SidePanel::left("guide_panel")
-            .resizable(false)
-            .exact_width(GUIDE_PANEL_WIDTH)
-            .show(ctx, |ui| {
-                render::render_guide_image(ui, &self.guide_images[1], "① この画面で待機");
+        if self.tab == MainTab::Settings {
+            // 設定 tab: the body is the settings page alone. The guide and live
+            // side panels are not drawn; that is safe because the live panel's
+            // viewport-resize logic keys on `show_live_chart`, not on drawing.
+            let file_state = crate::automation::config_file_state();
+            let mut save = false;
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let action = settings::render(
+                            ui,
+                            &mut self.settings,
+                            automation_running,
+                            &file_state,
+                        );
+                        if action == settings::SettingsAction::Save {
+                            save = true;
+                        }
+                    });
+            });
+            if save {
+                self.handle_save_settings();
+            }
+        } else {
+            // Left: the rehearsal-page guide image (fixed width).
+            egui::SidePanel::left("guide_panel")
+                .resizable(false)
+                .exact_width(GUIDE_PANEL_WIDTH)
+                .show(ctx, |ui| {
+                    render::render_guide_image(ui, &self.guide_images[1], "① この画面で待機");
+                });
+
+            // Right: the live distribution figure + statistics table (wide, resizable).
+            if show_live_panel {
+                egui::SidePanel::right("live_plot_panel")
+                    .resizable(true)
+                    .default_width(LIVE_PLOT_PANEL_WIDTH)
+                    .min_width(380.0)
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add_space(4.0);
+                                ui.heading("スコア分布（ライブ）");
+                                let (included, excluded) = self.live_chart.counts();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} 件（除外フラグ {} 件）",
+                                        included, excluded
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                                ui.add_space(6.0);
+                                // Snapshot the Copy handles first so the texture
+                                // borrow does not overlap the `&mut` borrow of the
+                                // copy-toast slot below (E0502 otherwise).
+                                let plot_tex = self.live_chart.texture().map(|t| (t.id(), t.size()));
+                                if let Some((tex_id, size)) = plot_tex {
+                                    // Scale to the panel width, preserving the figure's aspect.
+                                    let w = ui.available_width();
+                                    let aspect = size[1] as f32 / size[0] as f32;
+                                    // Images are Sense::hover() by default — without an
+                                    // explicit click sense, secondary_clicked() never fires.
+                                    let resp = ui.add(
+                                        egui::Image::new((tex_id, Vec2::new(w, w * aspect)))
+                                            .sense(egui::Sense::click()),
+                                    );
+                                    // Right-click copies the figure at native resolution:
+                                    // re-rendered from the exact stats behind the displayed
+                                    // texture (the RGBA buffer is not retained after upload).
+                                    let stats = self.live_chart.stats().cloned();
+                                    let icons = self.live_chart.icons().cloned();
+                                    copyable::copy_on_right_click(
+                                        ui,
+                                        &resp,
+                                        egui::Id::new("copy_live_plot"),
+                                        &mut self.copy_toast,
+                                        move || {
+                                            let stats = stats.ok_or_else(|| {
+                                                anyhow::anyhow!("live stats not available")
+                                            })?;
+                                            crate::analysis::charts::render_live_box_plot_rgba(
+                                                &stats,
+                                                icons.as_ref(),
+                                            )
+                                        },
+                                    );
+                                }
+                                ui.add_space(10.0);
+                                if let Some(stats) = self.live_chart.stats() {
+                                    render::render_live_stats_table(ui, stats);
+                                }
+                            });
+                    });
+            }
+
+            // Center: the state-driven control panel (narrow), scrollable so nothing clips.
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let actions =
+                            render::render_control_panel(ui, &mut self.state, &self.resume_icons);
+                        if actions.start { self.handle_start(); }
+                        if actions.stop { self.handle_stop(); }
+                        if actions.continue_run { self.handle_continue(); }
+                        if actions.generate_charts { self.handle_generate_charts(); }
+                        if actions.open_folder { self.handle_open_folder(); }
+                        if actions.refresh_resumable { self.scan_resumable_sessions(); }
+                        if actions.resume_selected { self.handle_resume_selected(); }
+                        if actions.back_to_idle { self.handle_back_to_idle(); }
+                        if actions.dismiss_selected { self.handle_dismiss_selected(); }
+                        if actions.extend { self.handle_extend(); }
+                        if actions.open_review { self.handle_open_review(); }
+                    });
             });
 
-        // Right: the live distribution figure + statistics table (wide, resizable).
-        if show_live_panel {
-            egui::SidePanel::right("live_plot_panel")
-                .resizable(true)
-                .default_width(LIVE_PLOT_PANEL_WIDTH)
-                .min_width(380.0)
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add_space(4.0);
-                            ui.heading("スコア分布（ライブ）");
-                            let (included, excluded) = self.live_chart.counts();
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} 件（除外フラグ {} 件）",
-                                    included, excluded
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                            ui.add_space(6.0);
-                            // Snapshot the Copy handles first so the texture
-                            // borrow does not overlap the `&mut` borrow of the
-                            // copy-toast slot below (E0502 otherwise).
-                            let plot_tex = self.live_chart.texture().map(|t| (t.id(), t.size()));
-                            if let Some((tex_id, size)) = plot_tex {
-                                // Scale to the panel width, preserving the figure's aspect.
-                                let w = ui.available_width();
-                                let aspect = size[1] as f32 / size[0] as f32;
-                                // Images are Sense::hover() by default — without an
-                                // explicit click sense, secondary_clicked() never fires.
-                                let resp = ui.add(
-                                    egui::Image::new((tex_id, Vec2::new(w, w * aspect)))
-                                        .sense(egui::Sense::click()),
-                                );
-                                // Right-click copies the figure at native resolution:
-                                // re-rendered from the exact stats behind the displayed
-                                // texture (the RGBA buffer is not retained after upload).
-                                let stats = self.live_chart.stats().cloned();
-                                let icons = self.live_chart.icons().cloned();
-                                copyable::copy_on_right_click(
-                                    ui,
-                                    &resp,
-                                    egui::Id::new("copy_live_plot"),
-                                    &mut self.copy_toast,
-                                    move || {
-                                        let stats = stats.ok_or_else(|| {
-                                            anyhow::anyhow!("live stats not available")
-                                        })?;
-                                        crate::analysis::charts::render_live_box_plot_rgba(
-                                            &stats,
-                                            icons.as_ref(),
-                                        )
-                                    },
-                                );
-                            }
-                            ui.add_space(10.0);
-                            if let Some(stats) = self.live_chart.stats() {
-                                render::render_live_stats_table(ui, stats);
-                            }
-                        });
-                });
         }
-
-        // Center: the state-driven control panel (narrow), scrollable so nothing clips.
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let actions =
-                        render::render_control_panel(ui, &mut self.state, &self.resume_icons);
-                    if actions.start { self.handle_start(); }
-                    if actions.stop { self.handle_stop(); }
-                    if actions.continue_run { self.handle_continue(); }
-                    if actions.generate_charts { self.handle_generate_charts(); }
-                    if actions.open_folder { self.handle_open_folder(); }
-                    if actions.refresh_resumable { self.scan_resumable_sessions(); }
-                    if actions.resume_selected { self.handle_resume_selected(); }
-                    if actions.back_to_idle { self.handle_back_to_idle(); }
-                    if actions.dismiss_selected { self.handle_dismiss_selected(); }
-                    if actions.extend { self.handle_extend(); }
-                    if actions.open_review { self.handle_open_review(); }
-                });
-        });
 
         // Review/edit window (floats over the main panel when open).
         self.render_review_window(ctx);
@@ -1299,6 +1355,30 @@ impl eframe::App for GuiApp {
 }
 
 impl GuiApp {
+    /// 保存 on the 設定 tab: write `config.json` FIRST, then replace the
+    /// in-memory config, so what runs next is always what is on disk. A failed
+    /// write leaves both untouched and keeps the edits on the page.
+    fn handle_save_settings(&mut self) {
+        // Clone the current struct (calibration etc. included) so the save
+        // never reverts fields the page does not edit. The read guard drops at
+        // the end of this statement, before set_config takes the write lock.
+        let mut cfg = crate::automation::get_config().clone();
+        self.settings.edit.apply_to(&mut cfg);
+        match crate::automation::save_config(&cfg) {
+            Ok(()) => {
+                crate::automation::set_config(cfg);
+                self.settings.saved = self.settings.edit;
+                self.settings.error = None;
+                self.settings.saved_toast = Some(Instant::now());
+                crate::log("Settings saved to config.json");
+            }
+            Err(e) => {
+                crate::log(&format!("Failed to save config.json: {}", e));
+                self.settings.error = Some(format!("⚠ 保存に失敗しました: {}", e));
+            }
+        }
+    }
+
     /// Handle tray icon menu events.
     fn handle_tray_events(&mut self, ctx: &egui::Context) {
         if let Some(receiver) = &self.menu_event_receiver {
