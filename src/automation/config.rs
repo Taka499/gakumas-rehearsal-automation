@@ -6,10 +6,30 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock, RwLockReadGuard};
 
-/// Global configuration instance, initialized once at startup.
-static CONFIG: OnceLock<AutomationConfig> = OnceLock::new();
+/// Global configuration instance, initialized once at startup and replaced
+/// in place by `set_config` when the GUI's 設定 tab saves. Readers take the
+/// read lock through `get_config()`; never bind that guard across a
+/// long-lived scope (e.g. the whole GUI event loop) or the next save deadlocks.
+static CONFIG: OnceLock<RwLock<AutomationConfig>> = OnceLock::new();
+
+/// How `config.json` was found at startup (see `ConfigFileState`). Set once
+/// by `init_config`; it never changes afterwards even if the file is written.
+static CONFIG_FILE_STATE: OnceLock<ConfigFileState> = OnceLock::new();
+
+/// Outcome of reading `config.json` at startup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigFileState {
+    /// No file next to the executable; defaults are in use. Saving creates it.
+    Missing,
+    /// The file was read and parsed.
+    Loaded,
+    /// The file exists but could not be read or parsed (the carried text is
+    /// the I/O or serde error). Defaults are in use, and saving MUST be
+    /// refused so a hand-maintained file is never silently overwritten.
+    Unparseable(String),
+}
 
 /// A rectangle in relative coordinates (0.0 to 1.0).
 /// Used for defining screen regions that scale with window size.
@@ -391,53 +411,107 @@ impl Default for AutomationConfig {
     }
 }
 
-/// Loads configuration from config.json or returns defaults.
-/// Looks for config.json in the same directory as the executable.
-fn load_config() -> AutomationConfig {
-    // Try to find config.json next to the executable
-    let config_path = crate::paths::get_exe_dir().join("config.json");
-
-    crate::log(&format!("Looking for config at: {}", crate::paths::relative_display(&config_path)));
-
-    if config_path.exists() {
-        match fs::read_to_string(config_path) {
-            Ok(contents) => match serde_json::from_str(&contents) {
-                Ok(config) => {
-                    crate::log("Config loaded from config.json");
-                    return config;
-                }
-                Err(e) => {
-                    crate::log(&format!(
-                        "Failed to parse config.json: {}. Using defaults.",
-                        e
-                    ));
-                }
-            },
+/// Reads a config file and reports how the read went (see `ConfigFileState`).
+/// Pure I/O against the given path: a missing file yields defaults + `Missing`;
+/// an unreadable or unparseable file yields defaults + `Unparseable(text)`.
+pub fn load_config_from(path: &Path) -> (AutomationConfig, ConfigFileState) {
+    if !path.exists() {
+        crate::log("config.json not found. Using default config.");
+        return (AutomationConfig::default(), ConfigFileState::Missing);
+    }
+    match fs::read_to_string(path) {
+        Ok(contents) => match serde_json::from_str(&contents) {
+            Ok(config) => {
+                crate::log("Config loaded from config.json");
+                (config, ConfigFileState::Loaded)
+            }
             Err(e) => {
                 crate::log(&format!(
-                    "Failed to read config.json: {}. Using defaults.",
+                    "Failed to parse config.json: {}. Using defaults.",
                     e
                 ));
+                (AutomationConfig::default(), ConfigFileState::Unparseable(e.to_string()))
             }
+        },
+        Err(e) => {
+            crate::log(&format!(
+                "Failed to read config.json: {}. Using defaults.",
+                e
+            ));
+            (AutomationConfig::default(), ConfigFileState::Unparseable(e.to_string()))
         }
-    } else {
-        crate::log("config.json not found. Using default config.");
     }
+}
 
-    AutomationConfig::default()
+/// Path of the config file: `config.json` next to the executable.
+fn config_path() -> std::path::PathBuf {
+    crate::paths::get_exe_dir().join("config.json")
+}
+
+/// Loads configuration from config.json or returns defaults.
+/// Looks for config.json in the same directory as the executable.
+fn load_config() -> (AutomationConfig, ConfigFileState) {
+    let path = config_path();
+    crate::log(&format!("Looking for config at: {}", crate::paths::relative_display(&path)));
+    load_config_from(&path)
 }
 
 /// Initializes the global configuration. Call once at startup.
 pub fn init_config() {
-    let _ = CONFIG.set(load_config());
+    let (config, state) = load_config();
+    let _ = CONFIG.set(RwLock::new(config));
+    let _ = CONFIG_FILE_STATE.set(state);
 }
 
-/// Returns a reference to the global configuration.
+/// Test-only initialiser that seeds the global from a value instead of the
+/// exe-dir file. A no-op if the global is already set (tests share a process).
+#[cfg(test)]
+pub(crate) fn init_config_for_test(config: AutomationConfig) {
+    let _ = CONFIG.set(RwLock::new(config));
+    let _ = CONFIG_FILE_STATE.set(ConfigFileState::Loaded);
+}
+
+/// Returns a read guard on the global configuration. Field access and
+/// `&*guard` deref to `AutomationConfig`; drop the guard promptly (do not bind
+/// it across a long-lived scope), because `set_config` needs the write lock.
 /// Panics if called before init_config().
-pub fn get_config() -> &'static AutomationConfig {
+pub fn get_config() -> RwLockReadGuard<'static, AutomationConfig> {
     CONFIG
         .get()
         .expect("Config not initialized. Call init_config() first.")
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Replaces the global configuration (after a successful save to disk, so
+/// memory never runs ahead of the file). Panics if called before init_config().
+pub fn set_config(config: AutomationConfig) {
+    let mut guard = CONFIG
+        .get()
+        .expect("Config not initialized. Call init_config() first.")
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = config;
+}
+
+/// How `config.json` was found at startup. `Missing` if `init_config` never
+/// ran (only in tests).
+pub fn config_file_state() -> ConfigFileState {
+    CONFIG_FILE_STATE
+        .get()
+        .cloned()
+        .unwrap_or(ConfigFileState::Missing)
+}
+
+/// Serializes the whole config (pretty JSON) to the given path.
+pub fn save_config_to(path: &Path, config: &AutomationConfig) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(config).map_err(std::io::Error::other)?;
+    fs::write(path, json)
+}
+
+/// Serializes the whole config to `config.json` next to the executable.
+pub fn save_config(config: &AutomationConfig) -> std::io::Result<()> {
+    save_config_to(&config_path(), config)
 }
 
 #[cfg(test)]
@@ -497,5 +571,52 @@ mod tests {
         let crop = review_crop_rect(&cfg, 0);
         assert_eq!(crop.width, 0.0);
         assert!(crop.height > 0.0);
+    }
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("gakumas_cfg_test_{}_{}", std::process::id(), name))
+    }
+
+    #[test]
+    fn load_missing_file_gives_defaults_and_missing() {
+        let path = temp_path("missing.json");
+        let _ = fs::remove_file(&path);
+        let (cfg, state) = load_config_from(&path);
+        assert_eq!(state, ConfigFileState::Missing);
+        assert_eq!(cfg.loading_timeout_ms, AutomationConfig::default().loading_timeout_ms);
+    }
+
+    #[test]
+    fn load_unparseable_file_gives_defaults_and_unparseable() {
+        let path = temp_path("broken.json");
+        fs::write(&path, "{ not json").unwrap();
+        let (cfg, state) = load_config_from(&path);
+        assert!(matches!(state, ConfigFileState::Unparseable(_)), "got {:?}", state);
+        assert_eq!(cfg.loading_timeout_ms, AutomationConfig::default().loading_timeout_ms);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_then_load_round_trips_and_reports_loaded() {
+        let path = temp_path("roundtrip.json");
+        let mut cfg = AutomationConfig::default();
+        cfg.loading_timeout_ms = 90000;
+        save_config_to(&path, &cfg).unwrap();
+        let (loaded, state) = load_config_from(&path);
+        assert_eq!(state, ConfigFileState::Loaded);
+        assert_eq!(loaded.loading_timeout_ms, 90000);
+        assert_eq!(loaded.result_timeout_ms, cfg.result_timeout_ms);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn set_config_is_observed_by_get_config() {
+        init_config_for_test(AutomationConfig::default());
+        let mut cfg = get_config().clone();
+        cfg.loading_timeout_ms = 123456;
+        set_config(cfg);
+        assert_eq!(get_config().loading_timeout_ms, 123456);
+        // Restore so other tests sharing the process see defaults.
+        set_config(AutomationConfig::default());
     }
 }

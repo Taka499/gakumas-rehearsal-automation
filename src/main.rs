@@ -179,9 +179,11 @@ fn main() -> Result<()> {
     // Load configuration
     automation::init_config();
 
-    // Check if developer mode is enabled
-    let config = automation::get_config();
-    if config.developer_mode {
+    // Check if developer mode is enabled. Read the flag and drop the guard at
+    // once: binding `get_config()` here would hold the read lock across the
+    // whole GUI event loop and deadlock the 設定 tab's first save.
+    let developer_mode = automation::get_config().developer_mode;
+    if developer_mode {
         // Run as system tray application (developer mode)
         log("Developer mode enabled - running tray application");
         run_tray_app()
@@ -409,7 +411,7 @@ unsafe extern "system" fn window_proc(
                     match capture::find_gakumas_window() {
                         Ok(game_hwnd) => {
                             log("Capturing region for brightness test...");
-                            match automation::measure_region_brightness(game_hwnd, config) {
+                            match automation::measure_region_brightness(game_hwnd, &config) {
                                 Ok(brightness) => {
                                     log(&format!("Region brightness: {:.2}", brightness));
                                     log(&format!(
@@ -666,7 +668,7 @@ fn capture_start_reference() {
     let ref_path = paths::get_rehearsal_template_dir().join("start_button_ref.png");
 
     // Capture and save
-    match automation::save_start_button_reference(game_hwnd, config, &ref_path) {
+    match automation::save_start_button_reference(game_hwnd, &config, &ref_path) {
         Ok(()) => {
             log(&format!(
                 "Start button reference saved to {}",
@@ -698,7 +700,7 @@ fn capture_skip_reference() {
     let ref_path = paths::get_rehearsal_template_dir().join("skip_button_ref.png");
 
     // Capture and save
-    match automation::save_skip_button_reference(game_hwnd, config, &ref_path) {
+    match automation::save_skip_button_reference(game_hwnd, &config, &ref_path) {
         Ok(()) => {
             log(&format!(
                 "Skip button reference saved to {}",
@@ -730,7 +732,7 @@ fn capture_end_reference() {
     let ref_path = paths::get_rehearsal_template_dir().join("end_button_ref.png");
 
     // Capture and save
-    match automation::save_end_button_reference(game_hwnd, config, &ref_path) {
+    match automation::save_end_button_reference(game_hwnd, &config, &ref_path) {
         Ok(()) => {
             log(&format!(
                 "End button reference saved to {}",

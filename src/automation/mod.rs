@@ -19,7 +19,8 @@ pub mod session_meta;
 pub mod state;
 
 pub use config::{
-    get_config, init_config, review_crop_rect, AutomationConfig, ButtonConfig, OcrRegions,
+    config_file_state, get_config, init_config, review_crop_rect, save_config, set_config,
+    AutomationConfig, ButtonConfig, ConfigFileState, OcrRegions,
     RelativeRect, ReviewCropAdjust,
 };
 pub use detection::{
