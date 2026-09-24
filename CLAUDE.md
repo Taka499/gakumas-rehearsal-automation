@@ -9,7 +9,7 @@ When writing complex features or significant refactors, use an ExecPlan (as desc
 When working on execution plans (ExecPlans), always read the full plan document completely before beginning any implementation or summarization. Confirm understanding by listing all milestones/phases before proceeding.
 
 Active ExecPlans (keep their `Progress` sections current; each is self-contained):
-- `docs/EXECPLAN_SETTINGS_TAB_TIMING.md` — 設定 tab exposing the four timing values (`loading_timeout_ms`, `result_timeout_ms`, `capture_delay_ms`, `max_click_retries`) with explicit save into `config.json`, plus Japanese timeout messages pointing at the tab (feedback issue `tia-tools/feedback#7`; designed 2026-09-24, not started).
+- (none — all shipped plans are closed; start new work by drafting a plan per `docs/PLANS.md` and listing it here)
 
 Completed ExecPlans (immutable history — one line each; full context, decisions, and evidence live in the plan file, durable rules in the ADRs and module notes below):
 - `docs/EXECPLAN_RESUME_AUTOMATION.md` — resume an interrupted automation run into its session folder (committed d968a4a; acceptance passed).
@@ -31,6 +31,7 @@ Completed ExecPlans (immutable history — one line each; full context, decision
 - `docs/EXECPLAN_FEEDBACK_FORM.md` — in-app feedback form → labeled issues in private `tia-tools/feedback` (real-UI acceptance 2026-07-12, issues #3–#5; per `docs/adr/0015`).
 - `docs/EXECPLAN_LINEUP_ICONS.md` — once-per-invocation start-page capture (`start_page.png`), idol-portrait column labels on the live/combined box plots + resume-picker strips, and a no-override block on resume/extend when the lineup differs (user-confirmed live acceptance 2026-09-21; no ADRs; CHANGELOG text drafted in the plan for the next release).
 - `docs/EXECPLAN_CHANGELOG_AND_JP_NOTES.md` — bilingual embedded `CHANGELOG.md` + in-app 更新履歴 window + Japanese update-hint convention + flagged-only review default (shipped v0.10.0, first CHANGELOG-first release; drafting rules in the release skill + CHANGELOG header comment).
+- `docs/EXECPLAN_SETTINGS_TAB_TIMING.md` — 実行 / 設定 tab strip; 設定 edits `loading_timeout_ms`/`result_timeout_ms`/`capture_delay_ms`/`max_click_retries` with explicit save into `config.json` (`RwLock` config global), plus typed `WaitTimeout` → Japanese status pointing at the tab (feedback `tia-tools/feedback#7`; user-accepted 2026-09-24; no ADRs).
 
 ## Durable Decisions (ADRs)
 

@@ -4,7 +4,7 @@ This ExecPlan is a living document. The sections `Progress`, `Surprises & Discov
 
 This plan must be maintained in accordance with `docs/PLANS.md` (read it in full before implementing). That file defines what a good ExecPlan is; this file is one such plan and must keep all of its required sections current.
 
-STATUS: ACCEPTED 2026-09-24 — all milestones implemented; manual acceptance passed; close-out pending.
+STATUS: COMPLETE — accepted 2026-09-24 (manual acceptance steps 1–10 passed by the user on the release build); closed out 2026-09-24. This plan is now immutable history; later corrections go in ADRs and `CLAUDE.md`.
 
 
 ## Purpose / Big Picture
@@ -25,7 +25,8 @@ You will know it works when: launching the app shows 「実行」 and 「設定�
 - [x] (2026-09-23 23:34Z) M1 — config seam: `RwLock` global, `set_config`, `save_config_to`, `ConfigFileState`, `main()` guard rebound, six call sites now pass `&config`; 4 new tests, 170 passed.
 - [x] (2026-09-23 23:45Z) M2 — `WaitTimeout`/`WaitKind` + `timeout_message_ja` in `detection.rs`; `wait_error_message` in `state.rs`; 6 new tests (176 passed); the two state tests were shown red by making the helper ignore the downcast, then green.
 - [x] (2026-09-24) M3 — 設定 tab: `src/gui/settings.rs` + `MainTab` strip, full-body swap, `handle_save_settings`, running-disabled, unparseable guard, 5 new tests, 181 passed; manual acceptance steps 1–10 passed by the user on the release build (user: "ACCEPTED", 2026-09-24).
-- [ ] M4 — docs (completed: README 使い方/Usage paragraphs, `CLAUDE.md` src/gui + src/automation notes, CHANGELOG draft under Artifacts and Notes; remaining: `/close-out` after the manual acceptance passes).
+- [x] (2026-09-24 14:54Z) M4 — docs: README 使い方/Usage paragraphs, `CLAUDE.md` src/gui + src/automation notes, CHANGELOG draft under Artifacts and Notes.
+- [x] (2026-09-24 15:00Z) Close-out: retrospective written, ADR sweep (zero ADRs — see Outcomes), plan moved to Completed in `CLAUDE.md`. Commits 47d6525, e8359d5, 8847ecf, 186256d on `feature/settings-tab-timing`.
 
 
 ## Surprises & Discoveries
@@ -82,7 +83,13 @@ You will know it works when: launching the app shows 「実行」 and 「設定�
 
 ## Outcomes & Retrospective
 
-(not started)
+Achieved, against the Purpose: the GUI now has a 実行 / 設定 tab strip; the 設定 tab edits the loading-wait timeout, the result-page timeout, the capture delay and the click retry count with an explicit 保存 that writes `config.json` first and then the in-memory config; controls are disabled while a series runs and values apply from the next invocation; saving is refused over an unparseable file; and an expired wait now ends the series with a Japanese status naming the tripped limit and the 設定 field that raises it. The user ran the ten manual acceptance steps on the release build and reported "ACCEPTED" on 2026-09-24. Unit tests went from 166 to 181; every new test was shown red against a deliberately broken target before going green.
+
+Nothing remains from the plan's scope. The feedback reporter (`tia-tools/feedback#7`) cannot be notified directly — feedback submitters are anonymous by design — so the fix reaches them only through the next release and its CHANGELOG entry (drafted under Artifacts and Notes; to be pasted during the release procedure).
+
+ADR sweep: zero ADRs. The single-home-in-`config.json` choice, the next-invocation-only semantics and the explicit-save rule are all plan-scoped and mechanically reversible; the one genuinely surprising trap — a `get_config()` read guard bound across the GUI event loop deadlocks the first save — is recorded in `CLAUDE.md`'s `src/automation/` note with a citation to this plan, and the `main()` binding that would have tripped it was rewritten in M1.
+
+Lessons learned: (1) returning a lock guard from a formerly `&'static` accessor is a mechanical seam change in Rust, but the audit for long-lived bindings is the real work — six call sites needed `&config`, and one binding at the top of `main()` would have deadlocked at runtime with no compile-time hint; (2) the grill-me interview settled nine decisions in about an hour and the implementation then compiled first time at every milestone, which is the strongest argument yet for interviewing before coding on this codebase; (3) `anyhow::Error::downcast_ref` let the typed timeout ride through the existing `Result<()>` wait signatures without touching the `GameOps` trait, keeping the state-machine tests' scripted fake intact.
 
 
 ## Context and Orientation
