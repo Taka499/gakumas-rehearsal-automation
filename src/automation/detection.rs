@@ -18,6 +18,72 @@ use crate::automation::config::{AutomationConfig, RelativeRect};
 use crate::automation::input::click_at_relative;
 use crate::capture::region::capture_region;
 
+/// Which blocking wait expired (see `WaitTimeout`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitKind {
+    /// `wait_for_start_page`: the rehearsal start page (開始する) never showed.
+    StartPage,
+    /// `wait_for_loading`: the Skip button never appeared / never enabled.
+    Loading,
+    /// `wait_for_result`: the result page (終了) never showed.
+    Result,
+}
+
+/// A wait ran past its configured limit. Returned (inside `anyhow::Error`) by
+/// the three wait functions so the state machine can tell a timeout apart
+/// from any other failure and render it as a pointed Japanese message
+/// (`timeout_message_ja`). `Display` keeps the English text for `session.log`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitTimeout {
+    pub kind: WaitKind,
+    /// The limit that tripped, in milliseconds (`loading_timeout_ms` for
+    /// `StartPage` and `Loading`, `result_timeout_ms` for `Result`).
+    pub limit_ms: u64,
+}
+
+impl std::fmt::Display for WaitTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self.kind {
+            WaitKind::StartPage => "rehearsal page",
+            WaitKind::Loading => "Skip button",
+            WaitKind::Result => "result page",
+        };
+        write!(f, "Timeout waiting for {} after {}ms", what, self.limit_ms)
+    }
+}
+
+impl std::error::Error for WaitTimeout {}
+
+/// Renders a millisecond limit for humans: whole seconds as `30秒`, otherwise
+/// one decimal (`1.5秒`).
+pub fn format_seconds_ja(ms: u64) -> String {
+    if ms % 1000 == 0 {
+        format!("{}秒", ms / 1000)
+    } else {
+        format!("{:.1}秒", ms as f64 / 1000.0)
+    }
+}
+
+/// The user-facing status text for an expired wait: names the wait that
+/// tripped, the limit, and the 設定-tab field that raises it.
+pub fn timeout_message_ja(t: &WaitTimeout) -> String {
+    let secs = format_seconds_ja(t.limit_ms);
+    match t.kind {
+        WaitKind::Loading => format!(
+            "スキップボタン待ちがタイムアウトしました（{}）。設定タブの「読み込み待ちタイムアウト」で延ばせます",
+            secs
+        ),
+        WaitKind::StartPage => format!(
+            "開始画面待ちがタイムアウトしました（{}）。設定タブの「読み込み待ちタイムアウト」で延ばせます",
+            secs
+        ),
+        WaitKind::Result => format!(
+            "結果画面待ちがタイムアウトしました（{}）。設定タブの「結果画面待ちタイムアウト」で延ばせます",
+            secs
+        ),
+    }
+}
+
 /// Calculates the average brightness (luminance) of an image.
 ///
 /// Uses the ITU-R BT.601 luma formula: Y = 0.299*R + 0.587*G + 0.114*B
@@ -280,10 +346,11 @@ pub fn wait_for_loading(
             }
 
             if start.elapsed() > timeout {
-                return Err(anyhow!(
-                    "Timeout waiting for Skip button (phase 1) after {}ms",
-                    config.loading_timeout_ms
-                ));
+                return Err(WaitTimeout {
+                    kind: WaitKind::Loading,
+                    limit_ms: config.loading_timeout_ms,
+                }
+                .into());
             }
 
             let region_img = capture_region(hwnd, &config.skip_button_region)?;
@@ -334,10 +401,11 @@ pub fn wait_for_loading(
         }
 
         if start.elapsed() > timeout {
-            return Err(anyhow!(
-                "Timeout waiting for Skip enabled (phase 2) after {}ms",
-                config.loading_timeout_ms
-            ));
+            return Err(WaitTimeout {
+                kind: WaitKind::Loading,
+                limit_ms: config.loading_timeout_ms,
+            }
+            .into());
         }
 
         let region_img = capture_region(hwnd, &config.skip_button_region)?;
@@ -438,10 +506,11 @@ pub fn wait_for_result(
         }
 
         if start.elapsed() > timeout {
-            return Err(anyhow!(
-                "Timeout waiting for result page after {}ms",
-                config.result_timeout_ms
-            ));
+            return Err(WaitTimeout {
+                kind: WaitKind::Result,
+                limit_ms: config.result_timeout_ms,
+            }
+            .into());
         }
 
         let region_img = capture_region(hwnd, &config.end_button_region)?;
@@ -551,10 +620,11 @@ pub fn wait_for_start_page(
         }
 
         if start.elapsed() > timeout {
-            return Err(anyhow!(
-                "Timeout waiting for rehearsal page after {}ms",
-                config.loading_timeout_ms
-            ));
+            return Err(WaitTimeout {
+                kind: WaitKind::StartPage,
+                limit_ms: config.loading_timeout_ms,
+            }
+            .into());
         }
 
         let region_img = capture_region(hwnd, &config.start_button_region)?;
@@ -610,4 +680,38 @@ pub fn check_button_similarity(
     let resized = resize_to_match(&region_img, ref_img.dimensions.0, ref_img.dimensions.1);
     let current_hist = calculate_histogram(&resized);
     Ok(histogram_similarity(&ref_img.histogram, &current_hist))
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn seconds_format_whole_and_fractional() {
+        assert_eq!(format_seconds_ja(30000), "30秒");
+        assert_eq!(format_seconds_ja(1500), "1.5秒");
+    }
+
+    #[test]
+    fn messages_name_the_wait_and_the_setting() {
+        let t = |kind| WaitTimeout { kind, limit_ms: 30000 };
+        assert_eq!(
+            timeout_message_ja(&t(WaitKind::Loading)),
+            "スキップボタン待ちがタイムアウトしました（30秒）。設定タブの「読み込み待ちタイムアウト」で延ばせます"
+        );
+        assert_eq!(
+            timeout_message_ja(&t(WaitKind::StartPage)),
+            "開始画面待ちがタイムアウトしました（30秒）。設定タブの「読み込み待ちタイムアウト」で延ばせます"
+        );
+        assert_eq!(
+            timeout_message_ja(&t(WaitKind::Result)),
+            "結果画面待ちがタイムアウトしました（30秒）。設定タブの「結果画面待ちタイムアウト」で延ばせます"
+        );
+    }
+
+    #[test]
+    fn display_keeps_english_log_text() {
+        let t = WaitTimeout { kind: WaitKind::StartPage, limit_ms: 5000 };
+        assert_eq!(t.to_string(), "Timeout waiting for rehearsal page after 5000ms");
+    }
 }

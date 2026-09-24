@@ -23,13 +23,23 @@ use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
 
 use crate::automation::config::{AutomationConfig, RelativeRect};
 use crate::automation::detection::{
-    load_reference_histogram, wait_for_loading, wait_for_result,
-    wait_for_start_page, ClickRetryInfo, ReferenceImage,
+    load_reference_histogram, timeout_message_ja, wait_for_loading, wait_for_result,
+    wait_for_start_page, ClickRetryInfo, ReferenceImage, WaitTimeout,
 };
 use crate::automation::input::click_at_relative;
 use crate::automation::lineup::{compare_lineups, Icon};
 use crate::automation::queue::OcrWorkItem;
 use crate::capture::capture_gakumas_to_buffer;
+
+/// The `Error` text for a failed wait. An expired limit (`WaitTimeout`, the
+/// only failure a user can fix by themselves) becomes the pointed Japanese
+/// message; every other failure keeps the English `"<prefix>: <error>"`.
+fn wait_error_message(prefix: &str, e: &anyhow::Error) -> String {
+    match e.downcast_ref::<WaitTimeout>() {
+        Some(t) => timeout_message_ja(t),
+        None => format!("{}: {}", prefix, e),
+    }
+}
 
 /// Global abort flag - set by abort hotkey handler.
 pub static ABORT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -418,7 +428,7 @@ impl<G: GameOps> AutomationContext<G> {
                             self.state = AutomationState::Aborted;
                         } else {
                             self.state =
-                                AutomationState::Error(format!("Start page wait failed: {}", e));
+                                AutomationState::Error(wait_error_message("Start page wait failed", &e));
                         }
                         Ok(false)
                     }
@@ -485,7 +495,7 @@ impl<G: GameOps> AutomationContext<G> {
                             self.state = AutomationState::Aborted;
                         } else {
                             self.state =
-                                AutomationState::Error(format!("Loading wait failed: {}", e));
+                                AutomationState::Error(wait_error_message("Loading wait failed", &e));
                         }
                         Ok(false)
                     }
@@ -525,7 +535,7 @@ impl<G: GameOps> AutomationContext<G> {
                             self.state = AutomationState::Aborted;
                         } else {
                             self.state =
-                                AutomationState::Error(format!("Result wait failed: {}", e));
+                                AutomationState::Error(wait_error_message("Result wait failed", &e));
                         }
                         Ok(false)
                     }
@@ -674,6 +684,7 @@ pub fn request_abort() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::automation::detection::WaitKind;
     use crate::automation::queue::create_work_queue;
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicU32;
@@ -700,6 +711,8 @@ mod tests {
         Ok,
         Fail,
         AbortFail,
+        /// The wait's configured limit expired (a typed `WaitTimeout`).
+        Timeout(WaitKind, u64),
     }
 
     /// Scripted [`GameOps`] fake. Records every call (with the argument that
@@ -733,6 +746,9 @@ mod tests {
                 WaitScript::AbortFail => {
                     self.abort = true;
                     Err(anyhow!("Abort requested"))
+                }
+                WaitScript::Timeout(kind, limit_ms) => {
+                    Err(WaitTimeout { kind, limit_ms }.into())
                 }
             }
         }
@@ -956,6 +972,46 @@ mod tests {
             ctx.ops.calls,
             vec!["wait_start_page(false)", "capture_start_page"],
             "nothing clicked after the mismatch"
+        );
+    }
+
+    #[test]
+    fn loading_wait_timeout_becomes_pointed_japanese_error() {
+        let mut mock = MockGame::new();
+        mock.wait_loading.push_back(WaitScript::Timeout(WaitKind::Loading, 30000));
+        let ctx = run_to_end(mock, 1, 1);
+        assert_eq!(
+            ctx.state,
+            AutomationState::Error(
+                "スキップボタン待ちがタイムアウトしました（30秒）。設定タブの「読み込み待ちタイムアウト」で延ばせます".to_string()
+            )
+        );
+        assert!(!ctx.ops.calls.iter().any(|c| c == "click_skip"));
+        assert_eq!(ctx.completed_iterations, 0);
+    }
+
+    #[test]
+    fn result_wait_timeout_names_the_result_setting() {
+        let mut mock = MockGame::new();
+        mock.wait_result.push_back(WaitScript::Timeout(WaitKind::Result, 45000));
+        let ctx = run_to_end(mock, 1, 1);
+        match &ctx.state {
+            AutomationState::Error(msg) => {
+                assert!(msg.starts_with("結果画面待ちがタイムアウトしました（45秒）"), "{msg}");
+                assert!(msg.contains("「結果画面待ちタイムアウト」"), "{msg}");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_timeout_wait_failure_keeps_english_prefix() {
+        let mut mock = MockGame::new();
+        mock.wait_loading.push_back(WaitScript::Fail);
+        let ctx = run_to_end(mock, 1, 1);
+        assert_eq!(
+            ctx.state,
+            AutomationState::Error("Loading wait failed: scripted wait failure".to_string())
         );
     }
 }
