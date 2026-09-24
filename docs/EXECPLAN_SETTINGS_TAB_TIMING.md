@@ -4,7 +4,7 @@ This ExecPlan is a living document. The sections `Progress`, `Surprises & Discov
 
 This plan must be maintained in accordance with `docs/PLANS.md` (read it in full before implementing). That file defines what a good ExecPlan is; this file is one such plan and must keep all of its required sections current.
 
-STATUS: DESIGNED — shaped in a grill-me session on 2026-09-24 (nine decisions in the Decision Log). Implementation has not started.
+STATUS: ACCEPTED 2026-09-24 — all milestones implemented; manual acceptance passed; close-out pending.
 
 
 ## Purpose / Big Picture
@@ -22,10 +22,10 @@ You will know it works when: launching the app shows 「実行」 and 「設定�
 
 - [x] (2026-09-23 20:30Z) Grill-me design session; nine decisions recorded in the Decision Log.
 - [x] (2026-09-23 21:10Z) Plan drafted in full (this revision); listed under Active ExecPlans in `CLAUDE.md`.
-- [ ] M1 — config seam: mutable global, `save_config_to`, `ConfigFileState`, guard-lifetime audit; unit tests.
-- [ ] M2 — typed wait timeout + Japanese status message; unit tests via `MockGame`.
-- [ ] M3 — 設定 tab: tab strip, settings page module, save/reset dispatch, running-disabled, unparseable-file guard; unit tests for the pure conversion/clamp helpers; manual acceptance.
-- [ ] M4 — docs: README (JP+EN), `CLAUDE.md` architecture notes, CHANGELOG text drafted in this plan for the next release; close-out.
+- [x] (2026-09-23 23:34Z) M1 — config seam: `RwLock` global, `set_config`, `save_config_to`, `ConfigFileState`, `main()` guard rebound, six call sites now pass `&config`; 4 new tests, 170 passed.
+- [x] (2026-09-23 23:45Z) M2 — `WaitTimeout`/`WaitKind` + `timeout_message_ja` in `detection.rs`; `wait_error_message` in `state.rs`; 6 new tests (176 passed); the two state tests were shown red by making the helper ignore the downcast, then green.
+- [x] (2026-09-24) M3 — 設定 tab: `src/gui/settings.rs` + `MainTab` strip, full-body swap, `handle_save_settings`, running-disabled, unparseable guard, 5 new tests, 181 passed; manual acceptance steps 1–10 passed by the user on the release build (user: "ACCEPTED", 2026-09-24).
+- [ ] M4 — docs (completed: README 使い方/Usage paragraphs, `CLAUDE.md` src/gui + src/automation notes, CHANGELOG draft under Artifacts and Notes; remaining: `/close-out` after the manual acceptance passes).
 
 
 ## Surprises & Discoveries
