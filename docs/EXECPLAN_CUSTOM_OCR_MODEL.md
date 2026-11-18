@@ -1,0 +1,214 @@
+# Replace Tesseract with a project-trained OCR model
+
+This ExecPlan is a living document. The sections `Progress`, `Surprises & Discoveries`, `Decision Log`, and `Outcomes & Retrospective` must be kept up to date as work proceeds. It is maintained in accordance with `docs/PLANS.md` (repository root).
+
+
+## Purpose / Big Picture
+
+The app reads rehearsal scores from screenshots of the game's result screen. Today it does so by shelling out to a bundled copy of the general-purpose Tesseract OCR engine (a 30 MB zip embedded in the exe and extracted next to it on first run), then repairing Tesseract's characteristic mistakes with a checksum solver. Tesseract was never designed for this screen: when two adjacent scores are both at least 1,000,000 the game draws them touching, Tesseract loses or misreads digits at the junction, and the app needs multi-threshold retries, a digit-stream fallback, and a human review step to recover. About 0.9% of screenshots still end up flagged for manual checking.
+
+After this plan the app reads the score rows and stage totals with a small neural network trained on the project's own 64,780 historical screenshots. The network is embedded in the exe and run in pure Rust on the CPU; there is no Tesseract, no extraction to disk, and no 30 MB zip. A prototype (see Surprises & Discoveries) already agreed with existing labels on 99.88% of held-out stage rows after five epochs and found wrong human-verified labels that Tesseract had produced. Users see the same results screen and CSVs as before, with fewer rows needing review; developers gain a reproducible training pipeline (`ml/ocr_model/`) and a one-button way to push adjudicated label corrections back into past sessions.
+
+To see it working at the end: run an automation series against the game, then open the review window. Rows read by the model appear exactly as before; the session log lines read `OCR stage N: scores=[...] total=Some(...) (ok)` without any Tesseract mention, and no `tesseract/` folder is created next to a fresh install.
+
+
+## Progress
+
+- [x] (2026-11-18 14:30Z) Investigation and prototype: data survey, scratch CRNN trained on the GPU (results in Surprises & Discoveries).
+- [x] (2026-11-18 17:30Z) Design interview (`/grill-me`): decisions D1–D10 recorded in the Decision Log.
+- [x] (2026-11-18 17:35Z) Branch `feature/custom-ocr-model` created from up-to-date `main`; this plan drafted.
+- [ ] M1: training pipeline in `ml/ocr_model/` (prep, labels, overrides, train, export, disagreement renders).
+- [ ] M1: first adjudication pass — `label_overrides.csv` populated from model-vs-label disagreements.
+- [ ] M2: tract-onnx spike — Rust loads the ONNX, logits match Python within tolerance; LFS-pointer guard test.
+- [ ] M3: Rust model engine in `src/ocr/model.rs` producing a `StageReadout` and feeding `reconcile_stage`.
+- [ ] M4: offline replay gate passes (numbers recorded here).
+- [ ] M5: developer-mode 「ラベル修正を適用」 button on the 設定 tab applies overrides to past sessions.
+- [ ] M6: model is the primary engine; one developer live shadow session logged and reviewed.
+- [ ] M7: Tesseract removed (code, zip, tests, `/debug-ocr` command updated); CHANGELOG entry; docs updated.
+- [ ] Close-out (`/close-out`): ADRs (supersede `docs/adr/0005`; record the bonus narrowing against `docs/adr/0006`), CLAUDE.md snapshot.
+
+
+## Surprises & Discoveries
+
+- Observation: the dataset is large and extremely uniform. 231 sessions, 64,780 screenshots; every screenshot is either 720x1280 or 721x1281 pixels. 43,148 screenshots have the 13th CSV column `recovery` (values: ok 38,883; repaired 3,745; flagged 373; manual 99; verified 48). Older rows lack the column and may contain silent overlap misreads, so they are excluded from training.
+  Evidence: scratch survey script over `target/release/output/`, 2026-11-18.
+
+- Observation: a stage that had fewer than three scoring characters shows an em-dash "—" in the empty slots; the CSV stores those slots as `0`. The model must learn a dedicated dash token, otherwise every such row is discarded (or mislabelled as the digit 0).
+  Evidence: rendered crops, session rows like `323424,0,0`.
+
+- Observation: a conv-only CRNN (1.17M parameters) reading a whole 28x720 score-row crop reached 99.95% exact-row agreement with the CSV labels on a temporal holdout after one epoch, and 99.88% (ok 13370/13374, repaired 1015/1029) on a 12-random-session holdout after six epochs. The temporal holdout (latest 10% of sessions) contained zero `repaired` rows, so it never tested the overlap case; held-out sets must be drawn from random sessions.
+  Evidence: scratch `train8.log`:
+      ep3 loss 0.0004 hold 0.99819 {'ok': '13361/13374', 'repaired': '1016/1029'}
+      ep5 loss 0.0002 hold 0.99875 {'ok': '13370/13374', 'repaired': '1015/1029'}
+
+- Observation: the human-checked rows (`verified`/`manual`) are not perfectly correct. Of the five such stages the one-epoch model disagreed with, three were wrong labels and the model was right (505,525/408,101 labelled 505,524/408,102; 731,508/415,671 labelled 731,507/415,672; 1,001 labelled 1,004). Each wrong label is a ±1 swap that preserves the stage total — a solver repair a human confirmed without noticing. The two genuine model errors were both at an overlap junction (a units digit hidden under the next number; a leading "2," read as "1," because nearly all millions in the data start with 1).
+  Evidence: scratch `gold_wrong.png` crops, inspected visually.
+
+- Observation: the full eight-epoch prototype run finished at 99.896% exact-row agreement on the 14,403 held-out stage rows (ok 13371/13374, repaired 1017/1029), still 5 disagreements on the 441 human-checked stages, and 110 disagreements on the 113,481 training stages (candidate label errors for adjudication).
+  Evidence: `train8.log`: `FINAL hold 0.99896 {'ok': '13371/13374', 'repaired': '1017/1029'} wrong=15`.
+
+- Observation: `torch.onnx.export` crashes on this machine with `UnicodeEncodeError: 'gbk' codec can't encode character '✅'` because the Windows console code page is GBK and the exporter prints an emoji. Run every `ml/ocr_model` script with `PYTHONUTF8=1` (set it in the scripts' entry point or the environment).
+  Evidence: traceback at the end of `train8.log`.
+
+- Observation: the remaining model misses were mostly two five-digit numbers merged with the separating space lost (for example `7637042812` for `76370 42812`), shrinking with more epochs.
+
+- Observation: loading the whole 2.6 GB crop array into RAM (plus Windows' other load) drove the machine low on memory; epoch time rose from ~175 s to ~2,000 s and the harness reaped the job. Epoch 1 also diverged to 0% accuracy at the one-cycle learning-rate peak of 2e-3 before recovering. The real pipeline must stream from a memory-mapped array and use a lower peak learning rate.
+  Evidence: `train8.log` epoch timings 175 s, 391 s, 2431 s, 4465 s; `ep1 loss 2.5940 hold 0.00000`.
+
+- Observation: the stage total and the bonus are both determined by the score row: `stage_total = c1 + c2 + c3 + floor(max(c1,c2,c3) / 5)` and `bonus = floor(max / 5)` (see `src/ocr/reconcile.rs`, module doc). Training labels for total crops can therefore be computed from CSV rows with no OCR at all.
+
+- Observation: PIL's grayscale conversion (`L = R*299/1000 + G*587/1000 + B*114/1000`) differs from the Rust `image` crate's `to_luma8` (Rec. 709 weights). Using each library's default would feed the model different pixels at training and inference time; preprocessing must be specified explicitly and checked by a parity test (M2).
+
+
+## Decision Log
+
+- Decision D1: End state is a full replacement. The model reads the score rows and stage totals; Tesseract is deleted at the end of this plan.
+  Rationale: two OCR engines forever means two pipelines to maintain and a 30 MB payload; the corpus is large enough to train a specialised model.
+  Date/Author: 2026-11-18, user (agent recommendation accepted).
+
+- Decision D2: The model reads only the score row and the stage total. Bonus-badge OCR is dropped, and with it `bonus_driven_repair` and the bonus argument's role in reconciliation; an unreadable total yields `Flagged`.
+  Rationale: total and bonus are both derivable from the row, the bonus was already demoted to a cross-check (`docs/adr/0006`), and the badge moves to whichever portrait scored highest. The total alone is the independent checksum.
+  Date/Author: 2026-11-18, user (agent recommendation accepted).
+
+- Decision D3: Checksum mismatches are resolved by the existing `src/ocr/reconcile.rs` fed with the model's readings, unchanged. A decoder that uses per-character probabilities to find the most likely checksum-consistent row is built only if replay evidence shows reconcile is insufficient.
+  Rationale: reconcile is a pure function over any reading; the model's residual errors (units digit at a junction, lost leading digit) are exactly the corruption classes its cost model handles.
+  Date/Author: 2026-11-18, user (agent recommendation accepted).
+
+- Decision D4: Inference uses the pure-Rust `tract-onnx` crate on the CPU, with the `.onnx` file embedded via `include_bytes!`.
+  Rationale: no native DLL to ship, nothing extracted to disk, no GPU required of users, and the model is covered by the existing minisign release signature (`docs/adr/0013`). A new model means a new release. `ort` (ONNX Runtime, ships a DLL) and `candle` (would need the network re-expressed) were rejected.
+  Date/Author: 2026-11-18, user (agent recommendation accepted).
+
+- Decision D5: Training code lives in this repository at `ml/ocr_model/` as its own `uv` project; the exported model is committed through Git LFS. A unit test asserts the embedded bytes are a real ONNX file and not an LFS pointer. Training data (session folders) never enters git.
+  Rationale: one repository keeps crop geometry, training, and the consumer in lockstep; a separate uv project keeps the multi-gigabyte CUDA PyTorch install out of the root `pyproject.toml`. LFS matches the existing convention for `resources/*.zip`. A clone without LFS gives `include_bytes!` a ~130-byte pointer that compiles but fails at runtime, hence the guard.
+  Date/Author: 2026-11-18, user chose LFS over the recommended plain binary commit.
+
+- Decision D6: The switch gate is an offline replay over the historical corpus (held-out sessions plus all adjudicated human-checked rows): the model pipeline must flag no more stages than the Tesseract pipeline and produce zero silent-wrong stages among adjudicated rows. After it passes, one developer-only live shadow session (both engines, disagreements logged into the session folder) precedes the release.
+  Rationale: 64,780 screenshots are far more evidence than a live shadow period in user builds could gather quickly; the short live session catches capture-path surprises.
+  Date/Author: 2026-11-18, user (agent recommendation accepted).
+
+- Decision D7: Label corrections are human-adjudicated and stored in `ml/ocr_model/label_overrides.csv`, keyed by session folder name, screenshot file name, and stage (never absolute paths). Training and replay read them on top of the CSVs, and they are also written back into the affected sessions' CSVs. A stage is "silent wrong" when the pipeline marks it `ok` or `repaired` and its values differ from the adjudicated truth; a wrong value marked `flagged` is acceptable because a human sees it.
+  Rationale: the user wants past session data corrected, not only the training labels.
+  Date/Author: 2026-11-18, user chose CSV write-back over the recommended overrides-only approach.
+
+- Decision D8: Corrections reach past sessions through a developer-mode-only button 「ラベル修正を適用」 on the 設定 tab. It walks every session under `output/` named in the overrides file, loads rows with `results_edit::load_review_rows`, patches matching stages with recovery `manual`, saves with `results_edit::save_review_rows` (which rewrites both CSVs together, `docs/adr/0009`), regenerates charts, skips already-applied rows, and reports "N rows in M sessions updated". A past-session picker for the review window is out of scope (backlog).
+  Rationale: the crate is binary-only (no `src/lib.rs`), so a standalone tool cannot reuse the real writer, and the review window only opens the latest session (`src/gui/mod.rs::handle_open_review`). `manual` already means "a row the user corrected by hand" (`src/automation/results_edit.rs::RECOVERY_MANUAL`), which adjudication is.
+  Date/Author: 2026-11-18, user (agent recommendation accepted after the user pointed out past sessions cannot be loaded).
+
+- Decision D9: Tesseract is removed within this plan (M7): the Tesseract OCR path, `resources/tesseract.zip`, `src/ocr/setup.rs` extraction, Tesseract-dependent ignored tests, and the Tesseract-specific steps of the `/debug-ocr` command (`.claude/commands/debug-ocr.md`). `docs/adr/0005` is superseded at close-out.
+  Rationale: the replay gate plus dev shadow is the safety net; a dead fallback in user builds costs maintenance and download size.
+  Date/Author: 2026-11-18, user (agent recommendation accepted).
+
+- Decision D10: Existing users' `<exe_dir>/tesseract/` folder is not deleted automatically; the CHANGELOG tells them they may delete it by hand.
+  Rationale: user preference not to delete files on users' machines.
+  Date/Author: 2026-11-18, user chose this over the recommended guarded delete-on-launch.
+
+- Decision D11: One model serves both crop kinds. Every crop is converted to grayscale with the PIL integer formula, resized (if needed) to height 28 with the width scaled proportionally, and fed as a variable-width input; the network is fully convolutional so width is free. If M1 shows totals reading worse than rows with a shared model, split into two models and record that here.
+  Rationale: one artifact, one preprocessing path, one parity test. Score-row crops are already 28 px tall at both screen sizes (`int(0.022 * 1280) = int(0.022 * 1281) = 28`); total crops (`int(0.035 * h) = 44` px tall) shrink to digit heights similar to the row's.
+  Date/Author: 2026-11-18, agent (drafting).
+
+- Decision D12: The shipped model is the gated model, trained without the held-out sessions; it is not retrained on all data after passing the gate. The held-out list is fixed in a checked-in `ml/ocr_model/split.json`.
+  Rationale: the gate then tests exactly the bytes that ship. Held-out sessions are ~1/7 of the data; the accuracy cost of leaving them out is negligible next to the value of an honest gate.
+  Date/Author: 2026-11-18, agent (drafting).
+
+- Decision D13: ADRs are written at close-out, not during the design interview, because the switch is conditional on replay evidence (D6). Expected ADRs: the model as OCR engine superseding `docs/adr/0005`, and the bonus no longer being read, narrowing `docs/adr/0006`.
+  Date/Author: 2026-11-18, agent.
+
+
+## Outcomes & Retrospective
+
+(Not started.)
+
+
+## Context and Orientation
+
+This is a Rust Windows application (`Cargo.toml`, Rust 2024 edition) that captures the game window, clicks through rehearsals automatically, and OCRs each result screenshot. Build and test conventions are in the repository-root `CLAUDE.md`; the most important for this plan are: build tests with `GAKUMAS_NO_MANIFEST=1 cargo test` (otherwise the admin manifest makes the test binary demand elevation), prefer `powershell -ExecutionPolicy Bypass -File scripts/build.ps1` for release builds (it aborts quickly if the app is running and locking the exe), and expect about 30 pre-existing warnings.
+
+A "session" is one automation series, stored in a folder `output/YYYYMMDD_HHMMSS/` next to the exe (on the developer machine: `target/release/output/`). It holds `screenshots/NNN_YYYYMMDD_HHMMSS.png`, `results.csv` (columns `iteration,timestamp,screenshot,s1c1..s3c3,recovery`; the screenshot column is an absolute path), `rehearsal_data.csv` (the same scores without metadata, used for statistics), `charts/`, `run-meta.json`, and `session.log`. "s2c3" means stage 2, character 3. The `recovery` column records how a row was read: `ok` (OCR passed the checksum directly), `repaired` (the solver reconstructed overlap damage), `flagged` (could not be verified; needs a human), `manual` (a human edited it), `verified` (a human confirmed it unchanged).
+
+The result screen (see `sample_rehearsal_result_page.png`) shows three stage blocks. Each has a stage total like "195,601 Pt" and below it a score row of three per-character scores like "50,139 50,796 78,889"; an empty character slot shows "—". Crops are defined in `config.json` as fractions of the window: `score_regions` (x 0.0, width 1.0, height 0.022, y 0.179 / 0.430 / 0.685) and `total_regions` (x 0.29, width 0.4, height 0.035, y 0.137 / 0.388 / 0.641). `src/ocr/preprocess.rs::crop_region` turns a fraction into pixels with truncating integer math: `x0 = (x * w) as u32`, `rw = (width * w) as u32` clamped to the image. The checksum is `stage_total = c1 + c2 + c3 + floor(max / 5)`.
+
+The current OCR path is `src/ocr/mod.rs::ocr_screenshot(img, regions) -> Result<StageReadout>`, called from `src/automation/ocr_worker.rs` (the background thread that OCRs each captured screenshot and appends CSV rows) and from a test hotkey in `src/main.rs`. For each stage it thresholds and Tesseract-reads the score row, total, and bonus, calls `src/ocr/reconcile.rs::reconcile_stage(raw, total, bonus) -> ([u32;3], Recovery)`, and on a flag retries at other thresholds and finally `reconstruct_from_digits`. Tesseract itself is `src/ocr/engine.rs` (runs `tesseract.exe` as a subprocess) and `src/ocr/setup.rs::ensure_tesseract` (extracts the embedded `resources/tesseract.zip`, called at startup from `src/main.rs`).
+
+Terms used in this plan. A "CRNN" is a convolutional neural network that turns an image strip into a sequence of per-column character probabilities. "CTC" (connectionist temporal classification) is the training loss and decoding rule that lets such a network read a whole line without being told where each character is: the network emits, for each horizontal step, a probability over the characters plus a special "blank"; decoding takes the most likely symbol per step, merges repeats, and drops blanks. "ONNX" is a portable file format for trained networks; "tract" is a Rust library that loads and runs ONNX files. "Logits" are the network's raw per-step scores before softmax. "Holdout" sessions are sessions never shown to the model during training, used to measure accuracy honestly. "Adjudicate" means a human looks at the crop and decides the true value.
+
+The ML tooling under `ml/ocr_model/` is developer tooling, not part of the app: it takes command-line arguments freely. The repository's "no command-line arguments" rule applies to the app executable only.
+
+
+## Plan of Work
+
+M1 — training pipeline. Create `ml/ocr_model/` as a standalone uv project (`pyproject.toml` with torch from the CUDA 12.8 wheel index, numpy, pillow, onnx, onnxscript, onnxruntime). `prep.py` walks a session root given on the command line, keeps rows that have a `recovery` value, and writes a memory-mapped `uint8` array of crops plus a JSON index under a data directory outside git (default `ml/ocr_model/data/`, gitignored). For each screenshot it produces three row crops and three total crops using the exact `crop_region` arithmetic and the explicit grayscale formula `L = (299*R + 587*G + 114*B + 500) // 1000`, then resizes to height 28 only if needed. Labels: the row label is the three values joined by spaces with `0` written as `-`; the total label is the computed checksum total (no separators). `label_overrides.csv` (columns `session,screenshot,stage,c1,c2,c3`) replaces CSV values when present. `split.py` writes `split.json` once (1/7 of sessions, fixed seed, random not temporal). `train.py` trains the fully convolutional CRNN with CTC over the alphabet `0123456789 -` (blank = index 0), streaming batches from the memory map, peak learning rate 1e-3, and reports per-kind (row/total) and per-recovery accuracy on the holdout and on the human-checked rows. It exports `scorerow.onnx` with input `x` of shape `[1, 1, 28, W]` (W dynamic) and output `logits` `[1, 13, W/4]`, and writes `model_card.json` (training date, git commit, session count, split hash, accuracies). `disagreements.py` renders every model-vs-label disagreement as an upscaled crop sheet with both readings for adjudication. The first adjudication pass fills `label_overrides.csv`; retrain once with the overrides. The trained `scorerow.onnx` is copied to `resources/model/scorerow.onnx` and tracked by LFS (`.gitattributes`: `resources/model/*.onnx filter=lfs diff=lfs merge=lfs -text`).
+
+M2 — tract spike (prototyping). Add `tract-onnx` to `Cargo.toml`. Write `src/ocr/model.rs` with only: embed the model bytes, a `preprocess(img, region) -> GrayCrop` implementing the same arithmetic, and `run_logits(&GrayCrop) -> Vec<[f32; 13]>`. `ml/ocr_model/export_fixtures.py` writes, for the six `tests/fixtures/overlap_samples/*.png`, the preprocessed crops and Python logits into `src/ocr/testdata/model_parity/` (small JSON). A unit test asserts Rust preprocessing reproduces the crop bytes exactly and Rust logits match within 1e-3. A second test asserts the embedded bytes do not start with `version https://git-lfs` and are larger than 1 MB. Promotion criterion: both tests pass and one crop infers in under 20 ms on the developer machine (measured in a `#[ignore]`d timing test); otherwise record the failure and reconsider `ort` in the Decision Log.
+
+M3 — model engine. In `src/ocr/model.rs` add CTC greedy decoding (also returning the minimum per-character confidence), parsing into `[u32; 3]` (dash → 0) and `Option<u32>` for the total, and `pub fn ocr_screenshot_model(img, regions) -> Result<StageReadout>` that, per stage, reads row and total, calls `reconcile_stage(raw, total, None)`, logs like the existing function, and fills `StageReadout` (bonuses all `None`). A row that does not decode to exactly three tokens is passed to reconcile as zeros with total present, which reconcile flags. Unit tests: decoding of hand-built logit sequences (repeats, blanks, dash tokens, merged-space failure), and the fixture screenshots producing the values the existing `ocr_overlap_recovery_e2e` test expects.
+
+M4 — offline replay gate. Add an `#[ignore]`d test `ocr_model_replay_gate` (or a scripted pair: Rust test emitting JSON + `ml/ocr_model/replay_report.py`) that, for every screenshot of the held-out sessions in `split.json` and every human-checked row, runs both `ocr_screenshot` (Tesseract) and `ocr_screenshot_model`, and writes per-stage results with the label (CSV + overrides). The report prints, for each engine, flagged-stage count, silent-wrong count against adjudicated truth, and lists all disagreements, which are adjudicated (adding overrides) until none is unresolved. Gate: model flagged count ≤ Tesseract flagged count, and model silent-wrong = 0 on adjudicated rows. Record the numbers in Progress and Outcomes. If the gate fails because of reconcile limits, revisit D3.
+
+M5 — bulk override apply. In `src/automation/` add `label_overrides.rs` with a pure `apply_overrides(rows: &mut [ReviewRow], session: &str, overrides: &[Override]) -> usize` (returns rows changed; skips rows already equal and `manual`), unit-tested, plus the I/O wrapper that walks sessions, saves with `save_review_rows`, and regenerates charts the same way the review save path does. In `src/gui/settings.rs` show, only when `developer_mode` is true, a section with a path field (default: the repo's `ml/ocr_model/label_overrides.csv` resolved relative to the exe at `../../ml/ocr_model/label_overrides.csv`, editable) and the 「ラベル修正を適用」 button, disabled while a series runs; dispatch via the existing settings action pattern and show the result count.
+
+M6 — switch. Make `ocr_worker.rs` and the `main.rs` test hotkey call `ocr_screenshot_model`. Behind `developer_mode` only, also run the Tesseract path and append disagreements to `<session>/ocr_shadow.csv`. Run one live series of at least 100 rehearsals, adjudicate any disagreement, and record the result.
+
+M7 — removal. Delete the shadow code, `src/ocr/engine.rs`, `src/ocr/setup.rs`, the Tesseract parts of `src/ocr/mod.rs` and `preprocess.rs` that become unused, `ensure_tesseract` from `main.rs`, `resources/tesseract.zip` and its `include_bytes!`, the Tesseract-only config fields' use (keep parsing them for old `config.json` files), and Tesseract `#[ignore]`d tests (replaced by model equivalents). Update `.claude/commands/debug-ocr.md` so its crop-debugging steps describe the model preprocessing instead of thresholded Tesseract input (it does not name Tesseract, but its thresholds become meaningless), `CLAUDE.md` (architecture, OCR pipeline, testing notes), `README.md`, and draft the bilingual CHANGELOG entry including the note that `tesseract/` can be deleted by hand.
+
+
+## Concrete Steps
+
+Working directory for all commands: the repository root `C:\Work\GitRepos\gakumas-rehearsal-automation`.
+
+M1 (PowerShell or Git Bash):
+
+    cd ml/ocr_model
+    uv sync
+    uv run python prep.py --sessions ../../target/release/output --out data
+    uv run python split.py --data data            # once; writes split.json
+    uv run python train.py --data data --epochs 8
+    uv run python disagreements.py --data data --out data/disagreements
+
+Expected `train.py` tail (numbers indicative):
+
+    hold rows 0.998x  totals 0.99xx  {'ok': ..., 'repaired': ...}
+    gold rows 0.99xx
+    exported scorerow.onnx (4.7 MB), model_card.json
+
+Rust (all milestones):
+
+    $env:GAKUMAS_NO_MANIFEST=1; cargo test            # PowerShell
+    GAKUMAS_NO_MANIFEST=1 cargo test                  # Git Bash
+    GAKUMAS_NO_MANIFEST=1 cargo test ocr_model_replay_gate -- --ignored --nocapture
+
+
+## Validation and Acceptance
+
+M1 is accepted when `train.py` reports holdout exact-row agreement ≥ 99.8% for rows and ≥ 99.8% for totals, and the disagreement sheet has been adjudicated. M2 when the parity and LFS-guard tests pass and fail when broken (corrupt one fixture byte; replace the model with a pointer file — watch red, restore). M3 when the decoder tests and the fixture-screenshot test pass. M4 when the replay report meets the gate (D6). M5 when, on a copy of a session folder with a known override, pressing the button changes exactly that row to the override values with recovery `manual`, both CSVs agree, charts regenerate, and pressing again reports 0 rows. M6 when a live 100-rehearsal series completes with the model and the shadow file's disagreements are adjudicated with zero model silent-wrong. M7 when the app builds and runs with no `tesseract.zip`, a fresh install creates no `tesseract/` folder, all tests pass, and a live series still records correct scores.
+
+
+## Idempotence and Recovery
+
+`prep.py` overwrites its output directory; `split.py` refuses to overwrite an existing `split.json` unless `--force` is passed (changing the split invalidates the gate). Training is repeatable; the model card records the commit and split hash. The override apply skips already-applied rows, so re-running is harmless; it writes through the same full-rewrite path as review saves, so a crash mid-write has the same characteristics as a review save. Until M7 the Tesseract path remains intact, so switching back is a one-line change in `ocr_worker.rs`.
+
+
+## Artifacts and Notes
+
+Prototype scripts (scratch, not committed) proved the approach: a 1.17M-parameter network of six 3x3 conv+BatchNorm+ReLU blocks (pooling height 28→14→7→3 and width 720→360→180, then mean over height), two width-5 1D convolutions with a residual connection, and a 1x1 output convolution over 13 classes.
+
+
+Out of scope, parked during the design interview in `docs/BACKLOG.md`: a session picker so the review window can open any past session; re-reading old sessions with the model to find further misreads.
+
+
+## Interfaces and Dependencies
+
+New Rust dependency: `tract-onnx` (latest stable at implementation time). New Python project: `ml/ocr_model/pyproject.toml` (torch CUDA 12.8 wheels, numpy, pillow, onnx, onnxscript, onnxruntime).
+
+In `src/ocr/model.rs`, by the end of M3:
+
+    pub struct GrayCrop { pub width: u32, pub height: u32, pub pixels: Vec<u8> }
+    pub fn preprocess(img: &ImageBuffer<Rgba<u8>, Vec<u8>>, region: &RelativeRect) -> GrayCrop;
+    pub struct Decoded { pub text: String, pub min_confidence: f32 }
+    pub fn read_crop(crop: &GrayCrop) -> Result<Decoded>;
+    pub fn ocr_screenshot_model(img: &ImageBuffer<Rgba<u8>, Vec<u8>>, regions: &OcrRegions) -> Result<StageReadout>;
+
+In `src/automation/label_overrides.rs`, by the end of M5:
+
+    pub struct Override { pub session: String, pub screenshot: String, pub stage: usize, pub values: [u32; 3] }
+    pub fn parse_overrides(csv_text: &str) -> Result<Vec<Override>>;
+    pub fn apply_overrides(rows: &mut [ReviewRow], session: &str, overrides: &[Override]) -> usize;
