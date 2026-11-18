@@ -106,6 +106,10 @@ To see it working at the end: run an automation series against the game, then op
   Rationale: one artifact, one preprocessing path, one parity test. Score-row crops are already 28 px tall at both screen sizes (`int(0.022 * 1280) = int(0.022 * 1281) = 28`); total crops (`int(0.035 * h) = 44` px tall) shrink to digit heights similar to the row's.
   Date/Author: 2026-11-18, agent (drafting).
 
+- Decision D11a (amends D11): crops are fed at their native size, never resized: score rows 28 px tall (720 or 721 wide), totals 44 px tall (288 wide). The network collapses height with a mean, so it accepts both heights; one model still serves both kinds. Storage right-pads widths to 721/288 by repeating the last column; inference never pads. If a capture size other than 720x1280/721x1281 ever appears, M3 adds a nearest-neighbour rescale to these reference heights, implemented identically on both sides.
+  Rationale: any resampling filter (PIL bilinear with its antialiasing, `image`'s filters) is hard to reproduce bit-for-bit in the other language; no resizing makes the M2 parity test trivially exact. Only the two capture sizes exist in 64,780 screenshots.
+  Date/Author: 2026-11-19, agent (M1 implementation).
+
 - Decision D12: The shipped model is the gated model, trained without the held-out sessions; it is not retrained on all data after passing the gate. The held-out list is fixed in a checked-in `ml/ocr_model/split.json`.
   Rationale: the gate then tests exactly the bytes that ship. Held-out sessions are ~1/7 of the data; the accuracy cost of leaving them out is negligible next to the value of an honest gate.
   Date/Author: 2026-11-18, agent (drafting).
