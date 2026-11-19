@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from .geometry import ROW_H, ROW_W, TOT_H, TOT_W, crop_gray, pad_width
+from .geometry import ROW_H, ROW_W, TOT_H, TOT_W, model_input
 from .labels import parse_values
 
 REPO = Path(__file__).resolve().parents[4]
@@ -39,19 +39,31 @@ def _crop(path: str):
         rgb = np.asarray(Image.open(path).convert("RGB"))
     except Exception as e:  # unreadable/truncated PNG: skip the row, keep going
         return path, None, None, str(e)
-    rows, tots = [], []
-    for s in range(3):
-        r = crop_gray(rgb, _regions["score"][s])
-        t = crop_gray(rgb, _regions["total"][s])
-        if r.shape[0] != ROW_H or t.shape[0] != TOT_H:
-            return path, None, None, f"unexpected crop heights {r.shape} {t.shape} (image {rgb.shape})"
-        rows.append(pad_width(r, ROW_W))
-        tots.append(pad_width(t, TOT_W))
+    try:
+        rows = [model_input(rgb, _regions["score"][s], "row") for s in range(3)]
+        tots = [model_input(rgb, _regions["total"][s], "total") for s in range(3)]
+    except ValueError as e:  # unexpected capture size
+        return path, None, None, str(e)
     return path, np.stack(rows), np.stack(tots), None
 
 
-def collect(sessions_root: Path) -> list[dict]:
+def unique_rows(items: list[dict], counts: dict[str, int]) -> tuple[list[dict], int]:
+    """Drop EVERY kept row whose screenshot appears in more than one CSV row.
+
+    `counts` must count every CSV data row naming the screenshot, including rows
+    `collect` discarded (no recovery value, unparseable scores): a screenshot
+    with two CSV rows has two competing labels whichever of them is valid.
+    Crops are written per screenshot, so keeping one would silently pick a label
+    (and could move a human-checked row into training under another's label).
+    """
+    kept = [it for it in items if counts.get(it["_path"], 0) == 1]
+    return kept, len(items) - len(kept)
+
+
+def collect(sessions_root: Path) -> tuple[list[dict], dict[str, int]]:
+    """(labelled rows, number of CSV data rows naming each screenshot path)."""
     items = []
+    counts: dict[str, int] = {}
     for d in sorted(os.listdir(sessions_root)):
         csv_path = sessions_root / d / "results.csv"
         if not csv_path.exists():
@@ -63,17 +75,20 @@ def collect(sessions_root: Path) -> list[dict]:
                 continue
             ri = header.index("recovery")
             for row in r:
+                if len(row) < 3:
+                    continue
+                shot = os.path.basename(row[2].replace("\\", "/"))
+                path = sessions_root / d / "screenshots" / shot
+                counts[str(path)] = counts.get(str(path), 0) + 1
                 if len(row) <= ri or not row[ri]:
                     continue
                 vals = parse_values(row[3:12])
                 if vals is None:
                     continue
-                shot = os.path.basename(row[2].replace("\\", "/"))
-                path = sessions_root / d / "screenshots" / shot
                 if path.exists():
                     items.append({"session": d, "screenshot": shot, "recovery": row[ri],
                                   "values": vals, "_path": str(path)})
-    return items
+    return items, counts
 
 
 def main():
@@ -87,7 +102,9 @@ def main():
 
     cfg = json.loads(a.config.read_text(encoding="utf-8"))
     regions = {"score": cfg["score_regions"], "total": cfg["total_regions"]}
-    items = collect(a.sessions)
+    items, dropped = unique_rows(*collect(a.sessions))
+    if dropped:
+        print(f"dropped {dropped} CSV rows that share a screenshot with another row", flush=True)
     print(f"{len(items)} labelled screenshots in {len(set(i['session'] for i in items))} sessions", flush=True)
 
     a.out.mkdir(parents=True, exist_ok=True)

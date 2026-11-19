@@ -50,3 +50,18 @@ def test_override_replaces_gold_label():
 def test_unreadable_screenshot_and_empty_stage_skipped():
     g = build_samples([item("A", "ok", V, ok=False), item("A", "ok", [0, 0, 0] + V[3:])], set(), {})
     assert {(s.item, s.stage) for s in g["train"]} == {(1, 1), (1, 2)}
+
+
+def test_prep_unique_rows_drops_all_copies_of_a_shared_screenshot():
+    from ocrmodel.prep import unique_rows
+    rows = [{"_path": "a", "recovery": "manual"}, {"_path": "a", "recovery": "ok"}, {"_path": "b", "recovery": "ok"}]
+    kept, dropped = unique_rows(rows, {"a": 2, "b": 1})
+    assert [r["_path"] for r in kept] == ["b"] and dropped == 2
+
+
+def test_prep_unique_rows_counts_rows_collect_discarded():
+    # Codex review: a screenshot named by one valid row and one discarded (e.g. unparseable) row
+    # still has two competing labels, so the valid row must go too.
+    from ocrmodel.prep import unique_rows
+    kept, dropped = unique_rows([{"_path": "a", "recovery": "verified"}], {"a": 2})
+    assert kept == [] and dropped == 1

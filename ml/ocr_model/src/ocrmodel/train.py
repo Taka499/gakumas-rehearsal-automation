@@ -29,6 +29,7 @@ import torch
 import torch.nn as nn
 
 from .ctc import greedy_decode
+from .geometry import ROW_H, ROW_W, TOT_H, TOT_W
 from .labels import encode, parse_overrides
 from .net import OcrNet
 from .samples import Sample, build_samples
@@ -68,7 +69,12 @@ class Data:
 
     def array(self, kind: str) -> np.ndarray:
         if kind not in self._arr:
-            self._arr[kind] = np.load(self.root / self.FILES[kind])
+            arr = np.load(self.root / self.FILES[kind])
+            want = (3, ROW_H, ROW_W) if kind == "row" else (3, TOT_H, TOT_W)
+            if arr.shape[1:] != want or arr.shape[0] != len(self.items):
+                raise SystemExit(f"{self.FILES[kind]} has shape {arr.shape}, expected (N={len(self.items)}, "
+                                 f"{', '.join(map(str, want))}); re-run `python -m ocrmodel.prep`")
+            self._arr[kind] = arr
         return self._arr[kind]
 
     def pixels(self, batch: list[Sample]) -> np.ndarray:
@@ -94,14 +100,20 @@ def batches(data: Data, samples: list[Sample], bs: int, aug: bool, shuffle: bool
     q: queue.Queue = queue.Queue(maxsize=6)
 
     def work():
-        for j in range(0, len(order) - (bs - 1 if shuffle else 0), bs):
-            b = order[j:j + bs]
-            if b:
-                q.put((to_tensor(data.pixels(b), aug), [torch.tensor(encode(s.text)) for s in b], b))
+        try:
+            for j in range(0, len(order) - (bs - 1 if shuffle else 0), bs):
+                b = order[j:j + bs]
+                if b:
+                    q.put((to_tensor(data.pixels(b), aug), [torch.tensor(encode(s.text)) for s in b], b))
+        except BaseException as e:  # hand the failure to the consumer instead of hanging it
+            q.put(e)
+            return
         q.put(None)
 
     threading.Thread(target=work, daemon=True).start()
     while (x := q.get()) is not None:
+        if isinstance(x, BaseException):
+            raise x
         yield x
 
 
@@ -145,22 +157,46 @@ def summarize(stats) -> dict:
 
 
 def export_onnx(net, path: Path, data: Data, probes: list[Sample]) -> float:
-    """Export with dynamic H/W; return max |onnxruntime - torch| over the probe samples."""
+    """Export with dynamic H/W, verify against PyTorch, then move into place.
+
+    Returns the max |onnxruntime - torch| seen; raises (leaving only
+    `<name>.unverified`) if any check fails.
+    """
     import onnxruntime as ort
     net = net.eval().cpu()
     h, w = torch.export.Dim("h", min=8, max=256), torch.export.Dim("w", min=16, max=4096)
     dummy = to_tensor(data.pixels([probes[0]]), False)
-    torch.onnx.export(net, (dummy,), str(path), input_names=["x"], output_names=["logits"],
+    tmp = path.with_name(path.name + ".unverified")
+    torch.onnx.export(net, (dummy,), str(tmp), input_names=["x"], output_names=["logits"],
                       dynamic_shapes={"x": {2: h, 3: w}}, dynamo=True, external_data=False)
-    sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    sess = ort.InferenceSession(str(tmp), providers=["CPUExecutionProvider"])
+    # Real crops plus width-trimmed copies, so the dynamic width axis is exercised too.
+    inputs = [to_tensor(data.pixels([s]), False) for s in probes]
+    inputs += [inputs[0][..., :w_] for w_ in (inputs[0].shape[-1] - 1, inputs[0].shape[-1] - 3, 64)]
     diff = 0.0
-    for s in probes:
-        x = to_tensor(data.pixels([s]), False)
+    for x in inputs:
         with torch.no_grad():
             ref = net(x).numpy()
         got = sess.run(None, {"x": x.numpy()})[0]
+        check_parity(ref, got, x.shape[-1])
         diff = max(diff, float(np.abs(ref - got).max()))
+    del sess
+    tmp.replace(path)  # only a verified export ever carries the final name
     return diff
+
+
+ONNX_TOLERANCE = 1e-3
+
+
+def check_parity(ref: np.ndarray, got: np.ndarray, width: int, tol: float = ONNX_TOLERANCE) -> None:
+    """Raise unless the ONNX output matches PyTorch's: same [1, K, width // 4] shape, finite, within tol."""
+    if got.shape != ref.shape or got.shape[-1] != width // 4:
+        raise RuntimeError(f"ONNX output shape {got.shape} vs torch {ref.shape} for width {width}")
+    if not (np.isfinite(got).all() and np.isfinite(ref).all()):
+        raise RuntimeError("non-finite logits in ONNX or torch output")
+    d = float(np.abs(ref - got).max())
+    if not d <= tol:
+        raise RuntimeError(f"ONNX vs torch max |diff| {d:.3e} exceeds {tol:.0e}")
 
 
 def main():
@@ -193,6 +229,7 @@ def main():
     log(f"run {run} kind {a.kind} device {DEV}; split {split['hash']}; overrides {len(overrides)}; "
         + ", ".join(f"{g} {len(v)}" for g, v in groups.items()))
 
+    data.array(a.kind)  # load + shape-check up front, on the main thread
     net = OcrNet().to(DEV)
     log(f"params {sum(p.numel() for p in net.parameters())}")
     steps_per_epoch = len(groups["train"]) // a.bs

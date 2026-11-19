@@ -55,3 +55,33 @@ def test_parse_and_apply_overrides():
 def test_parse_overrides_rejects_bad_stage():
     with pytest.raises(ValueError):
         parse_overrides("session,screenshot,stage,c1,c2,c3\ns,f.png,0,1,2,3\n")
+
+
+@pytest.mark.parametrize("line", [
+    "s,f.png,1,-5,2,3",          # negative score
+    "s,f.png,1,1.5,2,3",         # not an integer
+    "s,f.png,x,1,2,3",           # stage not a number
+])
+def test_parse_overrides_rejects_bad_values(line):
+    with pytest.raises(ValueError):
+        parse_overrides("session,screenshot,stage,c1,c2,c3\n" + line + "\n")
+
+
+def test_parse_overrides_rejects_duplicate_keys():
+    with pytest.raises(ValueError):
+        parse_overrides("session,screenshot,stage,c1,c2,c3\ns,f.png,1,1,2,3\ns,f.png,1,4,5,6\n")
+
+
+@pytest.mark.parametrize("text", [
+    "session,screenshot,stage,c1,c1,c2,c3\ns,f.png,1,1,2,3,4\n",   # duplicated column (Codex review)
+    "session,screenshot,stage,c1,c2\ns,f.png,1,1,2\n",             # missing column
+    "session,screenshot,stage,c1,c2,c3\ns,f.png,1,1,2,3,99\n",     # surplus field on a row
+    "session,screenshot,stage,c1,c2,c3\ns,f.png,1,1,2\n",          # short row
+])
+def test_parse_overrides_rejects_malformed_table(text):
+    with pytest.raises(ValueError):
+        parse_overrides(text)
+
+
+def test_parse_overrides_accepts_header_only_file():
+    assert parse_overrides("session,screenshot,stage,c1,c2,c3\n") == {}

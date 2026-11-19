@@ -46,17 +46,27 @@ def parse_row_text(text: str) -> list[int] | None:
 
 
 OverrideKey = tuple[str, str, int]  # (session folder, screenshot file name, stage 1..3)
+OVERRIDE_HEADER = ["session", "screenshot", "stage", "c1", "c2", "c3"]
 
 
 def parse_overrides(text: str) -> dict[OverrideKey, list[int]]:
     """Parse label_overrides.csv (header session,screenshot,stage,c1,c2,c3; stage is 1-based)."""
     out: dict[OverrideKey, list[int]] = {}
     rows = csv.DictReader(io.StringIO(text))
+    if rows.fieldnames != OVERRIDE_HEADER:
+        raise ValueError(f"label_overrides.csv header must be {','.join(OVERRIDE_HEADER)}, got {rows.fieldnames}")
     for n, r in enumerate(rows, start=2):
-        stage = int(r["stage"])
-        if stage not in (1, 2, 3):
-            raise ValueError(f"label_overrides.csv line {n}: stage must be 1..3, got {stage}")
-        out[(r["session"], r["screenshot"], stage)] = [int(r["c1"]), int(r["c2"]), int(r["c3"])]
+        if None in r or None in r.values():
+            raise ValueError(f"label_overrides.csv line {n}: expected exactly {len(OVERRIDE_HEADER)} fields")
+        if r["stage"] not in ("1", "2", "3"):
+            raise ValueError(f"label_overrides.csv line {n}: stage must be 1..3, got {r['stage']!r}")
+        cells = [r["c1"], r["c2"], r["c3"]]
+        if not all(c is not None and c.isdigit() for c in cells):
+            raise ValueError(f"label_overrides.csv line {n}: scores must be non-negative integers, got {cells}")
+        key = (r["session"], r["screenshot"], int(r["stage"]))
+        if key in out:
+            raise ValueError(f"label_overrides.csv line {n}: duplicate entry for {key}")
+        out[key] = [int(c) for c in cells]
     return out
 
 

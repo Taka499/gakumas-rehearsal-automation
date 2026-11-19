@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from ocrmodel.geometry import ROW_H, TOT_H, TOT_W, crop_box, pad_width, to_gray
+from ocrmodel.geometry import ROW_H, ROW_W, TOT_H, TOT_W, crop_box, fit_width, model_input, to_gray
 
 SCORE1 = {"x": 0.0, "y": 0.179, "width": 1.0, "height": 0.022}
 TOTAL1 = {"x": 0.29, "y": 0.137, "width": 0.4, "height": 0.035}
@@ -45,12 +45,39 @@ def test_to_gray_ignores_alpha():
     assert to_gray(rgba).tolist() == [[18]]
 
 
-def test_pad_width_repeats_last_column():
-    g = np.array([[1, 2], [3, 4]], dtype=np.uint8)
-    assert pad_width(g, 4).tolist() == [[1, 2, 2, 2], [3, 4, 4, 4]]
-    assert pad_width(g, 2) is g
-
-
-def test_pad_width_rejects_wider_crop():
+def test_fit_width_drops_right_columns_never_pads():
+    g = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.uint8)
+    assert fit_width(g, 2).tolist() == [[1, 2], [4, 5]]
+    assert fit_width(g, 3).tolist() == g.tolist()
     with pytest.raises(ValueError):
-        pad_width(np.zeros((2, 5), np.uint8), 4)
+        fit_width(g, 4)
+
+
+def test_crop_box_saturates_negative_like_rust_cast():
+    assert crop_box({"x": -0.1, "y": -0.5, "width": 0.5, "height": 0.5}, 100, 100) == (0, 0, 50, 50)
+
+
+@pytest.mark.parametrize("w,h", [(720, 1280), (721, 1281)])
+def test_model_input_shapes_identical_at_both_capture_sizes(w, h):
+    rgb = np.zeros((h, w, 3), np.uint8)
+    rgb[:, -1] = 255  # the 721st column must not survive
+    row = model_input(rgb, SCORE1, "row")
+    assert row.shape == (ROW_H, ROW_W)
+    assert row[:, -1].max() == (255 if w == 720 else 0)
+    assert model_input(rgb, TOTAL1, "total").shape == (TOT_H, TOT_W)
+
+
+def test_model_input_rejects_unexpected_height():
+    with pytest.raises(ValueError):
+        model_input(np.zeros((1000, 720, 3), np.uint8), SCORE1, "row")
+
+
+def test_model_input_rejects_unsupported_native_width():
+    # Codex review: a 1000-px-wide capture must not be silently trimmed to 720.
+    with pytest.raises(ValueError):
+        model_input(np.zeros((1280, 1000, 3), np.uint8), SCORE1, "row")
+
+
+def test_crop_box_rejects_non_finite_coordinates():
+    with pytest.raises(ValueError):
+        crop_box({"x": float("nan"), "y": 0.0, "width": 0.5, "height": 0.5}, 100, 100)

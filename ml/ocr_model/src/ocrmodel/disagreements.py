@@ -70,16 +70,55 @@ def checksum_hint(label: str, pred: str, total: int | None) -> str:
 
 
 def merge_overrides(existing: dict, rows: list[dict]) -> tuple[dict, int]:
-    out = dict(existing)
-    added = 0
+    """Fold verdicts into the override table; return (new table, number of keys changed).
+
+    'pred' and typed values install that score row. 'label' never writes:
+    it is accepted only when it does not contradict the table — no override
+    exists for the stage, or (score rows) the label shown IS the current
+    override. A 'label' verdict that contradicts an existing override raises,
+    because the sheet cannot tell a deliberate revision from a stale sheet
+    applied after a newer correction; the human must type the values they
+    want. A stage appearing twice in one sheet raises, whatever the verdicts.
+    """
+    seen: set = set()
+    targets: dict = {}
     for r in rows:
+        key = (r["session"], r["screenshot"], int(r["stage"]))
+        if key in seen:
+            raise ValueError(f"{key}: appears more than once in the sheet")
+        seen.add(key)
         vals = verdict_values(r)
-        if vals is not None:
-            key = (r["session"], r["screenshot"], int(r["stage"]))
-            if out.get(key) != vals:
-                added += 1
-            out[key] = vals
-    return out, added
+        if vals is None:
+            if key in existing and (r["kind"] != "row" or parse_row_text(r["label"]) != existing[key]):
+                raise ValueError(f"{key}: verdict 'label' contradicts the existing override {existing[key]}; "
+                                 "type the score row you want instead of 'label'")
+            continue
+        targets[key] = vals
+    out = dict(existing)
+    changed = 0
+    for key, vals in targets.items():
+        if out.get(key) != vals:
+            changed += 1
+        out[key] = vals
+    return out, changed
+
+
+def validate_against_run(rows: list[dict], wrong: list[dict]) -> list[str]:
+    """Problems with a filled-in sheet, checked against the run's wrong_*.json records.
+
+    Every sheet row must match a recorded disagreement exactly on its identity
+    and readings (group, session, screenshot, stage, kind, label, pred), so an
+    accidental edit of those columns can never redirect a correction.
+    """
+    fields = ("group", "session", "screenshot", "stage", "kind", "label", "pred")
+    known = {tuple(str(w[f]) for f in fields) for w in wrong}
+    problems = []
+    for n, r in enumerate(rows, start=2):
+        if r.get("stage") not in ("1", "2", "3"):
+            problems.append(f"line {n}: stage {r.get('stage')!r} is not 1..3")
+        elif tuple(str(r.get(f, "")) for f in fields) not in known:
+            problems.append(f"line {n}: does not match any disagreement recorded by this run (edited?)")
+    return problems
 
 
 def render(run: Path, sessions: Path, config: Path):
@@ -126,7 +165,7 @@ def read_totals(total_run: Path, sessions: Path, config: Path, keys: list[tuple[
     """Stage totals read by the trained total model for (session, screenshot, stage 1..3) keys."""
     import torch
     from .ctc import greedy_decode
-    from .geometry import crop_gray
+    from .geometry import model_input
     from .net import OcrNet
     regions = json.loads(config.read_text(encoding="utf-8"))["total_regions"]
     net = OcrNet()
@@ -137,7 +176,7 @@ def read_totals(total_run: Path, sessions: Path, config: Path, keys: list[tuple[
         for key in keys:
             session, shot, stage = key
             rgb = np.asarray(Image.open(sessions / session / "screenshots" / shot).convert("RGB"))
-            g = crop_gray(rgb, regions[stage - 1])
+            g = model_input(rgb, regions[stage - 1], "total")
             x = torch.from_numpy(g).float().div(255.0)[None, None]
             text, _ = greedy_decode(net(x)[0].numpy())
             out[key] = int(text) if text.isdigit() else None
@@ -173,13 +212,30 @@ def apply(run: Path, overrides_path: Path):
     pending = [i + 2 for i, r in enumerate(rows) if not r["verdict"].strip()]
     if pending:
         sys.exit(f"{len(pending)} rows lack a verdict (CSV lines {pending[:10]}...)")
+    wrong = []
+    for g in ("gold", "hold", "train"):
+        p = run / f"wrong_{g}.json"
+        if p.exists():
+            wrong += [w | {"group": g} for w in json.loads(p.read_text(encoding="utf-8"))]
+    problems = validate_against_run(rows, wrong)
+    if problems:
+        sys.exit("refusing to apply:\n  " + "\n  ".join(problems[:20]))
     existing = parse_overrides(overrides_path.read_text(encoding="utf-8"))
-    merged, added = merge_overrides(existing, rows)
-    with open(overrides_path, "w", encoding="utf-8", newline="") as f:
+    try:
+        merged, added = merge_overrides(existing, rows)
+    except ValueError as e:
+        sys.exit(f"refusing to apply: {e}")
+    # Write a sibling temp file, round-trip it through the strict parser, then
+    # atomically replace: an interruption never leaves a truncated override table.
+    tmp = overrides_path.with_name(overrides_path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(["session", "screenshot", "stage", "c1", "c2", "c3"])
         for (s, shot, st), v in sorted(merged.items()):
             w.writerow([s, shot, st, *v])
+    if parse_overrides(tmp.read_text(encoding="utf-8")) != merged:
+        sys.exit(f"refusing to apply: {tmp} did not round-trip; {overrides_path} left unchanged")
+    tmp.replace(overrides_path)
     print(f"{added} overrides added/changed; {len(merged)} total -> {overrides_path}")
 
 
