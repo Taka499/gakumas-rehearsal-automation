@@ -17,8 +17,9 @@ To see it working at the end: run an automation series against the game, then op
 - [x] (2026-11-18 14:30Z) Investigation and prototype: data survey, scratch CRNN trained on the GPU (results in Surprises & Discoveries).
 - [x] (2026-11-18 17:30Z) Design interview (`/grill-me`): decisions D1–D10 recorded in the Decision Log.
 - [x] (2026-11-18 17:35Z) Branch `feature/custom-ocr-model` created from up-to-date `main`; this plan drafted.
-- [ ] M1: training pipeline in `ml/ocr_model/` (prep, labels, overrides, train, export, disagreement renders).
-- [ ] M1: first adjudication pass — `label_overrides.csv` populated from model-vs-label disagreements.
+- [x] (2026-11-18 19:00Z) M1: training pipeline in `ml/ocr_model/` (prep, labels, overrides, train, export, disagreement renders) — committed 2c0739f.
+- [x] (2026-11-19 05:30Z) M1: two-model split (D14), schedule fix (D15), RAM-loaded crops; row_v1 (holdout 99.94%) and total_v1 (99.97%) trained and exported; checksum `hint` tool added.
+- [ ] M1: first adjudication pass (completed: 100 row disagreements hinted, verdicts proposed — 97 pred, 3 label; remaining: human confirmation, `apply`, retrain both models with overrides, copy .onnx to `resources/model/`).
 - [ ] M2: tract-onnx spike — Rust loads the ONNX, logits match Python within tolerance; LFS-pointer guard test.
 - [ ] M3: Rust model engine in `src/ocr/model.rs` producing a `StageReadout` and feeding `reconcile_stage`.
 - [ ] M4: offline replay gate passes (numbers recorded here).
@@ -54,6 +55,24 @@ To see it working at the end: run an automation series against the game, then op
 
 - Observation: loading the whole 2.6 GB crop array into RAM (plus Windows' other load) drove the machine low on memory; epoch time rose from ~175 s to ~2,000 s and the harness reaped the job. Epoch 1 also diverged to 0% accuracy at the one-cycle learning-rate peak of 2e-3 before recovering. The real pipeline must stream from a memory-mapped array and use a lower peak learning rate.
   Evidence: `train8.log` epoch timings 175 s, 391 s, 2431 s, 4465 s; `ep1 loss 2.5940 hold 0.00000`.
+
+- Observation: the first full M1 run (joint rows+totals, one-cycle schedule, gradient clip 5) sat at 0% held-out accuracy with mean loss 5.9 then 4.5 for two epochs. 400-step comparisons (constant lr 1e-3, batch 128, seed 0) gave inconsistent results — escape from the all-blank phase is fragile — and an 800-step joint run exposed the BatchNorm blend:
+  Evidence (`data/ablate.out`, `data/ablate2.out`, scratch):
+      rows only, no clip       last50 loss 0.0046  hold row 0.982
+      rows only, clip 5        last50 loss 2.4190  hold row 0.000
+      rows+totals, no clip     last50 loss 4.9315  hold row 0.000 total 0.000
+      rows+totals, clip 5      last50 loss 0.1042  hold row 0.584 total 0.904
+      joint warm300 seed0      last50 loss 0.0009  hold row 0.373 total 1.000   <- trained, but eval breaks rows
+  Led to D14 (two models) and D15 (schedule).
+
+- Observation: stopping a background job from the agent harness kills the shell but not the Python process `uv run` spawned; the orphan kept the GPU and ~2.5–6.6 GB RAM (PIDs 60608, 19928, 48772, 12252 had to be ended by hand). Launch long jobs as `exec .venv/Scripts/python.exe -m ...` so the tracked process is Python itself. Separately, the harness's memory-pressure guard killed two runs while the developer's Android emulator (MuMu, ~7 GB RAM, ~4.6 GB VRAM) was running; training needs ~3 GB RAM and ~3 GB VRAM and should run when the emulator is idle.
+
+- Observation: the separately trained models (rows: holdout 99.94%, ok 17004/17004, repaired 973/984; totals: holdout 99.97%, ok 17004/17004, repaired 978/984) disagree with the CSV labels on 100 row stages across all groups, and in nearly all of them the labels are wrong, not the models. Checksum hints (row reading vs the total model's reading): 38 only the model's row fits, 3 only the label fits, 59 both fit (the readings differ by moving 1–9 units between adjacent numbers, which keeps the sum). All 38 total-model disagreements are explained by the row model's reading, i.e. the two independent models agree with each other wherever they disagree with a label. Zoomed crops show the "both" cases are solver mis-repairs: on fully visible numbers the screen plainly shows the model's reading (498,758/64,331 labelled 498,755/64,334), and in overlap rows the partly covered units digit is still legible and matches the model (…80**5**, …44**2**, …60**7**, 991,90**0**). The 3 label-wins are all a leading "2," the row model reads as "1," (training data has very few scores ≥ 2,000,000).
+  Evidence: `data/runs/row_v1/disagreements.csv` (hint column), `data/zoom_both.png`; total-run cross-check "total disagreements 38 explained by model row reading 38".
+  Consequence: the current solver's exact-checksum "repairs" are sometimes wrong — a reading that satisfies the checksum is not necessarily the screen's values — so "repaired" rows in historical data carry a small silent-error rate that the model removes.
+
+- Observation: with memory-mapped crops the training process's working set reached ~7 GB (mapped pages stay resident) and the host's memory guard killed the run; reading only the needed kind's array into RAM caps it at 3.6–3.7 GB for the totals run.
+  Evidence: total_v1 monitor lines `[max python WS 3.6 GB]` every epoch.
 
 - Observation: the stage total and the bonus are both determined by the score row: `stage_total = c1 + c2 + c3 + floor(max(c1,c2,c3) / 5)` and `bonus = floor(max / 5)` (see `src/ocr/reconcile.rs`, module doc). Training labels for total crops can therefore be computed from CSV rows with no OCR at all.
 
@@ -110,6 +129,14 @@ To see it working at the end: run an automation series against the game, then op
   Rationale: any resampling filter (PIL bilinear with its antialiasing, `image`'s filters) is hard to reproduce bit-for-bit in the other language; no resizing makes the M2 parity test trivially exact. Only the two capture sizes exist in 64,780 screenshots.
   Date/Author: 2026-11-19, agent (M1 implementation).
 
+- Decision D14 (exercises D11's fallback): two models of the same architecture, one per crop kind — `scorerow.onnx` reads score rows, `stagetotal.onnx` reads stage totals. `ocrmodel.train --kind row|total` trains one at a time.
+  Rationale: a single network trained on alternating row and total batches reached training loss 0.0009 yet read only 37% of held-out rows (100% of totals) at evaluation time. BatchNorm keeps one set of running statistics, blended across two very different input distributions; training mode normalises each batch with its own statistics, evaluation mode with the blend, which fits totals and breaks rows. Two models remove the problem with no change to the proven network; the cost is a second ~4.7 MB file and a second session in Rust.
+  Date/Author: 2026-11-19, agent (M1, evidence in Surprises & Discoveries).
+
+- Decision D15: training schedule is a 300-step linear warmup to the peak learning rate (1e-3), then cosine decay to zero; no gradient clipping.
+  Rationale: CTC models first pass through a phase of emitting only blanks; the original one-cycle schedule started at lr/25 and spent ~2.4 epochs ramping, and with clipping at norm 5 the first full run stayed at 0% for two epochs. Short-run comparisons showed escape from that phase is fragile (clipping alone stalled rows-only; rows-only without clipping reached 98.2% in 400 steps), so the schedule reaches full learning rate quickly and does not cap gradients.
+  Date/Author: 2026-11-19, agent (M1).
+
 - Decision D12: The shipped model is the gated model, trained without the held-out sessions; it is not retrained on all data after passing the gate. The held-out list is fixed in a checked-in `ml/ocr_model/split.json`.
   Rationale: the gate then tests exactly the bytes that ship. Held-out sessions are ~1/7 of the data; the accuracy cost of leaving them out is negligible next to the value of an honest gate.
   Date/Author: 2026-11-18, agent (drafting).
@@ -140,9 +167,9 @@ The ML tooling under `ml/ocr_model/` is developer tooling, not part of the app: 
 
 ## Plan of Work
 
-M1 — training pipeline. Create `ml/ocr_model/` as a standalone uv project (`pyproject.toml` with torch from the CUDA 12.8 wheel index, numpy, pillow, onnx, onnxscript, onnxruntime). `prep.py` walks a session root given on the command line, keeps rows that have a `recovery` value, and writes a memory-mapped `uint8` array of crops plus a JSON index under a data directory outside git (default `ml/ocr_model/data/`, gitignored). For each screenshot it produces three row crops and three total crops using the exact `crop_region` arithmetic and the explicit grayscale formula `L = (299*R + 587*G + 114*B + 500) // 1000`, then resizes to height 28 only if needed. Labels: the row label is the three values joined by spaces with `0` written as `-`; the total label is the computed checksum total (no separators). `label_overrides.csv` (columns `session,screenshot,stage,c1,c2,c3`) replaces CSV values when present. `split.py` writes `split.json` once (1/7 of sessions, fixed seed, random not temporal). `train.py` trains the fully convolutional CRNN with CTC over the alphabet `0123456789 -` (blank = index 0), streaming batches from the memory map, peak learning rate 1e-3, and reports per-kind (row/total) and per-recovery accuracy on the holdout and on the human-checked rows. It exports `scorerow.onnx` with input `x` of shape `[1, 1, 28, W]` (W dynamic) and output `logits` `[1, 13, W/4]`, and writes `model_card.json` (training date, git commit, session count, split hash, accuracies). `disagreements.py` renders every model-vs-label disagreement as an upscaled crop sheet with both readings for adjudication. The first adjudication pass fills `label_overrides.csv`; retrain once with the overrides. The trained `scorerow.onnx` is copied to `resources/model/scorerow.onnx` and tracked by LFS (`.gitattributes`: `resources/model/*.onnx filter=lfs diff=lfs merge=lfs -text`).
+M1 — training pipeline. Create `ml/ocr_model/` as a standalone uv project (`pyproject.toml` with torch from the CUDA 12.8 wheel index, numpy, pillow, onnx, onnxscript, onnxruntime). `python -m ocrmodel.prep` (package `ml/ocr_model/src/ocrmodel/`) walks a session root given on the command line, keeps rows that have a `recovery` value, and writes a memory-mapped `uint8` array of crops plus a JSON index under a data directory outside git (default `ml/ocr_model/data/`, gitignored). For each screenshot it produces three row crops and three total crops using the exact `crop_region` arithmetic and the explicit grayscale formula `L = (299*R + 587*G + 114*B + 500) // 1000`, fed at native size (rows 28 px tall, totals 44 px; D11a), right-padded in storage to widths 721/288. Labels: the row label is the three values joined by spaces with `0` written as `-`; the total label is the computed checksum total (no separators). `label_overrides.csv` (columns `session,screenshot,stage,c1,c2,c3`) replaces CSV values when present. `ocrmodel.split` writes `split.json` once (1/7 of sessions, fixed seed, random not temporal). `ocrmodel.train --kind row|total` trains one fully convolutional CRNN per crop kind (D14) with CTC over the alphabet `0123456789 -` (blank = index 0), streaming batches from the memory map, 300-step warmup to 1e-3 then cosine decay, no clipping (D15), and reports per-recovery accuracy on the holdout and on the human-checked rows. It exports `scorerow.onnx` or `stagetotal.onnx` with input `x` of shape `[1, 1, H, W]` (H and W dynamic) and output `logits` `[1, 13, W/4]`, and writes `model_card.json` (training date, git commit, session count, split hash, accuracies). `ocrmodel.disagreements render` renders every model-vs-label disagreement as an upscaled crop sheet with both readings for adjudication. The first adjudication pass fills `label_overrides.csv` (`ocrmodel.disagreements apply`); retrain once with the overrides. The trained `scorerow.onnx` and `stagetotal.onnx` are copied to `resources/model/` and tracked by LFS (`.gitattributes`: `resources/model/*.onnx filter=lfs diff=lfs merge=lfs -text`).
 
-M2 — tract spike (prototyping). Add `tract-onnx` to `Cargo.toml`. Write `src/ocr/model.rs` with only: embed the model bytes, a `preprocess(img, region) -> GrayCrop` implementing the same arithmetic, and `run_logits(&GrayCrop) -> Vec<[f32; 13]>`. `ml/ocr_model/export_fixtures.py` writes, for the six `tests/fixtures/overlap_samples/*.png`, the preprocessed crops and Python logits into `src/ocr/testdata/model_parity/` (small JSON). A unit test asserts Rust preprocessing reproduces the crop bytes exactly and Rust logits match within 1e-3. A second test asserts the embedded bytes do not start with `version https://git-lfs` and are larger than 1 MB. Promotion criterion: both tests pass and one crop infers in under 20 ms on the developer machine (measured in a `#[ignore]`d timing test); otherwise record the failure and reconsider `ort` in the Decision Log.
+M2 — tract spike (prototyping). Add `tract-onnx` to `Cargo.toml`. Write `src/ocr/model.rs` with only: embed both models' bytes, a `preprocess(img, region) -> GrayCrop` implementing the same arithmetic, and `run_logits(kind, &GrayCrop) -> Vec<[f32; 13]>` (kind selects the row or total model). `ml/ocr_model/export_fixtures.py` writes, for the six `tests/fixtures/overlap_samples/*.png`, the preprocessed crops and Python logits into `src/ocr/testdata/model_parity/` (small JSON). A unit test asserts Rust preprocessing reproduces the crop bytes exactly and Rust logits match within 1e-3. A second test asserts each model's embedded bytes do not start with `version https://git-lfs` and are larger than 1 MB. Promotion criterion: both tests pass and one crop infers in under 20 ms on the developer machine (measured in a `#[ignore]`d timing test); otherwise record the failure and reconsider `ort` in the Decision Log.
 
 M3 — model engine. In `src/ocr/model.rs` add CTC greedy decoding (also returning the minimum per-character confidence), parsing into `[u32; 3]` (dash → 0) and `Option<u32>` for the total, and `pub fn ocr_screenshot_model(img, regions) -> Result<StageReadout>` that, per stage, reads row and total, calls `reconcile_stage(raw, total, None)`, logs like the existing function, and fills `StageReadout` (bonuses all `None`). A row that does not decode to exactly three tokens is passed to reconcile as zeros with total present, which reconcile flags. Unit tests: decoding of hand-built logit sequences (repeats, blanks, dash tokens, merged-space failure), and the fixture screenshots producing the values the existing `ocr_overlap_recovery_e2e` test expects.
 
@@ -163,16 +190,17 @@ M1 (PowerShell or Git Bash):
 
     cd ml/ocr_model
     uv sync
-    uv run python prep.py --sessions ../../target/release/output --out data
-    uv run python split.py --data data            # once; writes split.json
-    uv run python train.py --data data --epochs 8
-    uv run python disagreements.py --data data --out data/disagreements
+    uv run python -m ocrmodel.prep --sessions ../../target/release/output --out data
+    uv run python -m ocrmodel.split --data data       # once; writes split.json (done: hash 0531a38b7e9e214b)
+    PYTHONUTF8=1 uv run python -m ocrmodel.train --kind row --data data --epochs 8 --run data/runs/row_v1
+    PYTHONUTF8=1 uv run python -m ocrmodel.train --kind total --data data --epochs 8 --run data/runs/total_v1
+    uv run python -m ocrmodel.disagreements render --run data/runs/row_v1 --sessions ../../target/release/output
 
-Expected `train.py` tail (numbers indicative):
+Expected `train` tail (numbers indicative):
 
-    hold rows 0.998x  totals 0.99xx  {'ok': ..., 'repaired': ...}
-    gold rows 0.99xx
-    exported scorerow.onnx (4.7 MB), model_card.json
+    FINAL hold: {"acc": 0.998x, ...}
+    FINAL gold: {"acc": 0.99xx, ...}
+    exported data/runs/row_v1/scorerow.onnx (4.7 MB), onnx vs torch max |diff| ~1e-6
 
 Rust (all milestones):
 
@@ -208,7 +236,8 @@ In `src/ocr/model.rs`, by the end of M3:
     pub struct GrayCrop { pub width: u32, pub height: u32, pub pixels: Vec<u8> }
     pub fn preprocess(img: &ImageBuffer<Rgba<u8>, Vec<u8>>, region: &RelativeRect) -> GrayCrop;
     pub struct Decoded { pub text: String, pub min_confidence: f32 }
-    pub fn read_crop(crop: &GrayCrop) -> Result<Decoded>;
+    pub enum CropKind { Row, Total }
+    pub fn read_crop(kind: CropKind, crop: &GrayCrop) -> Result<Decoded>;
     pub fn ocr_screenshot_model(img: &ImageBuffer<Rgba<u8>, Vec<u8>>, regions: &OcrRegions) -> Result<StageReadout>;
 
 In `src/automation/label_overrides.rs`, by the end of M5:

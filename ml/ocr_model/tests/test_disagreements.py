@@ -37,3 +37,14 @@ def test_merge_counts_only_real_changes():
     merged, added = merge_overrides(existing, [d(), d(stage="2", verdict="1 2 3"), d(stage="3", verdict="label")])
     assert added == 1
     assert merged == {("S", "a.png", 1): [505525, 408101, 520252], ("S", "a.png", 2): [1, 2, 3]}
+
+
+def test_checksum_hint_picks_the_consistent_reading():
+    from ocrmodel.disagreements import checksum_hint
+    # 505,525 + 408,101 + 520,252 + floor(520,252 / 5) = 1,537,928
+    assert checksum_hint("505524 408102 520252", "505525 408101 520252", 1537928) == "both"  # ±1 swap keeps the sum
+    assert checksum_hint("121659 - -", "121661 - -", 121661 + 121661 // 5) == "pred"
+    assert checksum_hint("121661 - -", "121659 - -", 121661 + 121661 // 5) == "label"
+    assert checksum_hint("1 2 3", "4 5 6", 999) == "neither"
+    assert checksum_hint("1 2 3", "7637042812 3", 3) == "neither"   # unparseable reading never matches
+    assert checksum_hint("1 2 3", "4 5 6", None) == "no-total"

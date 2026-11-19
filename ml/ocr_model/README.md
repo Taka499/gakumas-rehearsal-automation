@@ -1,6 +1,6 @@
 # Rehearsal score OCR model — training pipeline
 
-This folder trains the small neural network that reads rehearsal scores from result-screen screenshots, replacing Tesseract (design and decisions: `docs/EXECPLAN_CUSTOM_OCR_MODEL.md`). It is developer tooling: the app never runs Python. The app embeds the exported `scorerow.onnx` (shipped at `resources/model/scorerow.onnx`, tracked by Git LFS) and runs it in Rust.
+This folder trains the small neural network that reads rehearsal scores from result-screen screenshots, replacing Tesseract (design and decisions: `docs/EXECPLAN_CUSTOM_OCR_MODEL.md`). It is developer tooling: the app never runs Python. There are two models of the same architecture, one per crop kind: `scorerow.onnx` (score rows) and `stagetotal.onnx` (stage totals) — a single shared model failed because BatchNorm statistics blend the two kinds (plan decision D14). The app embeds both (shipped under `resources/model/`, tracked by Git LFS) and runs them in Rust.
 
 ## What the model reads
 
@@ -26,13 +26,22 @@ Set `PYTHONUTF8=1` when training: on a Windows console with a non-UTF-8 code pag
 ## Retraining
 
     uv run python -m ocrmodel.prep --sessions ../../target/release/output --out data
-    PYTHONUTF8=1 uv run python -m ocrmodel.train --data data --epochs 8 --run data/runs/<name>
+    PYTHONUTF8=1 uv run python -m ocrmodel.train --kind row   --data data --epochs 8 --run data/runs/row_<name>
+    PYTHONUTF8=1 uv run python -m ocrmodel.train --kind total --data data --epochs 8 --run data/runs/total_<name>
 
-`prep` writes ~4.3 GB of memory-mapped crops to `data/` (gitignored); re-run it when new sessions exist. Do not re-run `split` — `split.json` is frozen so the replay gate measures the same held-out sessions every time (`--force` exists but invalidates earlier gate results). `train` prints per-epoch held-out accuracy and finally writes `net.pt`, `scorerow.onnx`, `model_card.json` (commit, split hash, accuracies) and `wrong_{hold,gold,train}.json` to the run folder. It also checks that ONNX Runtime reproduces PyTorch's output (`onnx_max_abs_diff`, expect ~1e-6 or less).
+`prep` writes ~4.3 GB of memory-mapped crops to `data/` (gitignored); re-run it when new sessions exist. Do not re-run `split` — `split.json` is frozen so the replay gate measures the same held-out sessions every time (`--force` exists but invalidates earlier gate results). `train` prints per-epoch held-out accuracy and finally writes `net.pt`, `scorerow.onnx` or `stagetotal.onnx`, `model_card.json` (commit, split hash, accuracies) and `wrong_{hold,gold,train}.json` to the run folder. It also checks that ONNX Runtime reproduces PyTorch's output (`onnx_max_abs_diff`, expect ~1e-6 or less).
+
+Training needs ~3 GB of free RAM and ~3 GB of free GPU memory; run it when other GPU-heavy programs (emulators, games) are idle. If you launch it from a tool that stops jobs by killing the shell, start Python directly (`exec .venv/Scripts/python.exe -m ocrmodel.train ...`) so stopping the job also stops Python.
 
 ## Adjudicating disagreements
 
-    uv run python -m ocrmodel.disagreements render --run data/runs/<name> --sessions ../../target/release/output
+    uv run python -m ocrmodel.disagreements render --run data/runs/row_<name> --sessions ../../target/release/output
+
+(and the same for the `total_<name>` run). With both models trained, add checksum evidence to the score-row sheet:
+
+    uv run python -m ocrmodel.disagreements hint --run data/runs/row_<name> --total-run data/runs/total_<name> --sessions ../../target/release/output
+
+which fills a `hint` column — the total the total model reads and which reading (`label`, `pred`, `both`, `neither`) satisfies `c1 + c2 + c3 + floor(max / 5) == total`. "both" means the two readings differ by moving units between adjacent numbers; look at the crop. In the first pass every inspected "both" case was a solver mis-repair and the model was right.
 
 Open `data/runs/<name>/sheets/*.png` (each tile shows the screenshot crop, the CSV label, and the model reading, numbered by CSV line) and fill the `verdict` column of `disagreements.csv`: `label` (the CSV is right), `pred` (the model's row reading is right), or the true row as three integers (0 for a dash; required when a total disagreement reveals a wrong row). Then:
 
@@ -42,4 +51,4 @@ merges the verdicts into `label_overrides.csv`. Commit that file, retrain, and p
 
 ## Shipping a model
 
-Copy the run's `scorerow.onnx` to `resources/model/scorerow.onnx` and commit it together with `model_card.json` copied to `resources/model/model_card.json`. A new model reaches users only through a new app release.
+Copy each run's `.onnx` to `resources/model/` and its `model_card.json` beside it as `scorerow.card.json` / `stagetotal.card.json`, and commit them together. A new model reaches users only through a new app release.

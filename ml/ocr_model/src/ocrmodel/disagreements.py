@@ -4,6 +4,12 @@
     (fill the `verdict` column of <run>/disagreements.csv, looking at <run>/sheets/*.png)
     uv run python -m ocrmodel.disagreements apply --run data/runs/<run>
 
+Optional, before filling verdicts for a score-row run:
+    uv run python -m ocrmodel.disagreements hint --run data/runs/<row run> --total-run data/runs/<total run>         --sessions ../../target/release/output
+adds a `hint` column: the stage total read by the total model, and which reading satisfies the
+checksum c1 + c2 + c3 + floor(max / 5) == total — "label", "pred", "both", "neither", or
+"no-total" (total unreadable). The hint is evidence for the human, not a verdict.
+
 Verdict values:
     label        the CSV label is right (model wrong) — no override
     pred         the model's score-row reading is right (row disagreements only)
@@ -20,7 +26,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .geometry import crop_box
-from .labels import parse_overrides, parse_row_text
+from .labels import parse_overrides, parse_row_text, total_value
 from .prep import REPO
 from .split import PROJECT
 
@@ -48,6 +54,19 @@ def verdict_values(row: dict) -> list[int] | None:
     if len(toks) == 3 and all(t.isdigit() for t in toks):
         return [int(t) for t in toks]
     raise ValueError(f"verdict must be 'label', 'pred', or three integers, got {v!r}")
+
+
+def checksum_hint(label: str, pred: str, total: int | None) -> str:
+    """Which score-row reading is consistent with the stage total."""
+    if total is None:
+        return "no-total"
+
+    def ok(text):
+        vals = parse_row_text(text)
+        return vals is not None and total_value(vals) == total
+
+    lo, po = ok(label), ok(pred)
+    return {(True, False): "label", (False, True): "pred", (True, True): "both"}.get((lo, po), "neither")
 
 
 def merge_overrides(existing: dict, rows: list[dict]) -> tuple[dict, int]:
@@ -103,6 +122,51 @@ def render(run: Path, sessions: Path, config: Path):
     print(f"{len(rows)} disagreements -> {out_csv}, {sheets}")
 
 
+def read_totals(total_run: Path, sessions: Path, config: Path, keys: list[tuple[str, str, int]]) -> dict:
+    """Stage totals read by the trained total model for (session, screenshot, stage 1..3) keys."""
+    import torch
+    from .ctc import greedy_decode
+    from .geometry import crop_gray
+    from .net import OcrNet
+    regions = json.loads(config.read_text(encoding="utf-8"))["total_regions"]
+    net = OcrNet()
+    net.load_state_dict(torch.load(total_run / "net.pt", map_location="cpu"))
+    net.eval()
+    out = {}
+    with torch.no_grad():
+        for key in keys:
+            session, shot, stage = key
+            rgb = np.asarray(Image.open(sessions / session / "screenshots" / shot).convert("RGB"))
+            g = crop_gray(rgb, regions[stage - 1])
+            x = torch.from_numpy(g).float().div(255.0)[None, None]
+            text, _ = greedy_decode(net(x)[0].numpy())
+            out[key] = int(text) if text.isdigit() else None
+    return out
+
+
+def hint(run: Path, total_run: Path, sessions: Path, config: Path):
+    path = run / "disagreements.csv"
+    with open(path, encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    keys = sorted({(r["session"], r["screenshot"], int(r["stage"])) for r in rows if r["kind"] == "row"})
+    totals = read_totals(total_run, sessions, config, keys)
+    counts: dict[str, int] = {}
+    for r in rows:
+        if r["kind"] != "row":
+            r["hint"] = ""
+            continue
+        t = totals[(r["session"], r["screenshot"], int(r["stage"]))]
+        h = checksum_hint(r["label"], r["pred"], t)
+        r["hint"] = f"{h} (total {t})"
+        counts[h] = counts.get(h, 0) + 1
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, FIELDS + ["hint"])
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in FIELDS + ["hint"]})
+    print(f"hints written to {path}: {counts}")
+
+
 def apply(run: Path, overrides_path: Path):
     with open(run / "disagreements.csv", encoding="utf-8", newline="") as f:
         rows = list(csv.DictReader(f))
@@ -127,12 +191,19 @@ def main():
     r.add_argument("--run", type=Path, required=True)
     r.add_argument("--sessions", type=Path, required=True)
     r.add_argument("--config", type=Path, default=REPO / "config.json")
+    h = sub.add_parser("hint")
+    h.add_argument("--run", type=Path, required=True)
+    h.add_argument("--total-run", type=Path, required=True)
+    h.add_argument("--sessions", type=Path, required=True)
+    h.add_argument("--config", type=Path, default=REPO / "config.json")
     p = sub.add_parser("apply")
     p.add_argument("--run", type=Path, required=True)
     p.add_argument("--overrides", type=Path, default=PROJECT / "label_overrides.csv")
     a = ap.parse_args()
     if a.cmd == "render":
         render(a.run, a.sessions, a.config)
+    elif a.cmd == "hint":
+        hint(a.run, a.total_run, a.sessions, a.config)
     else:
         apply(a.run, a.overrides)
 
