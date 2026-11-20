@@ -122,10 +122,6 @@ pub fn run_ocr_worker(
                 };
                 let scores = readout.scores;
 
-                if shadow {
-                    run_shadow(&img, &regions, &readout, &work_item, &shadow_path);
-                }
-
                 // Log the extracted scores
                 crate::log(&format!(
                     "OCR complete for iteration {}: Stage1={:?}, Stage2={:?}, Stage3={:?}",
@@ -179,6 +175,21 @@ pub fn run_ocr_worker(
                         "OCR worker: failed to write raw CSV for iteration {}: {}",
                         work_item.iteration, e
                     ));
+                }
+
+                // Shadow last, after the model result is recorded everywhere, and
+                // with panics contained: a failure in the Tesseract path must never
+                // cost this iteration's result or end the worker (queued items).
+                if shadow {
+                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_shadow(&img, &regions, &readout, &work_item, &shadow_path)
+                    }));
+                    if caught.is_err() {
+                        crate::log(&format!(
+                            "OCR shadow: Tesseract path panicked for iteration {}; result unaffected",
+                            work_item.iteration
+                        ));
+                    }
                 }
             }
             Err(_) => {

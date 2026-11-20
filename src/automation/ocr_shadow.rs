@@ -39,12 +39,13 @@ pub fn disagreement_lines(iteration: u32, screenshot: &str, model: &StageReadout
         .collect()
 }
 
-/// Appends `lines` to `path`, writing the header first when the file is new.
+/// Appends `lines` to `path`, writing the header first when the file is new or
+/// empty (an earlier first write that failed can leave an empty file).
 pub fn append_lines(path: &Path, lines: &[String]) -> Result<()> {
     if lines.is_empty() {
         return Ok(());
     }
-    let new = !path.exists();
+    let new = std::fs::metadata(path).map_or(true, |m| m.len() == 0);
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -94,6 +95,7 @@ mod tests {
         let p = dir.path().join("ocr_shadow.csv");
         append_lines(&p, &[]).unwrap();
         assert!(!p.exists(), "empty append must not create the file");
+        std::fs::write(&p, "").unwrap(); // left by a failed first write
         append_lines(&p, &["a".into()]).unwrap();
         append_lines(&p, &["b".into()]).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("{SHADOW_HEADER}\na\nb\n"));
