@@ -51,4 +51,8 @@ merges the verdicts into `label_overrides.csv`. Commit that file, retrain, and p
 
 ## Shipping a model
 
-Copy each run's `.onnx` to `resources/model/` and its `model_card.json` beside it as `scorerow.card.json` / `stagetotal.card.json`, and commit them together. A new model reaches users only through a new app release.
+Copy each run's `.onnx` to `resources/model/` and its `model_card.json` beside it as `scorerow.card.json` / `stagetotal.card.json`, then regenerate the Rust parity fixture from the shipped models:
+
+    uv run python -m ocrmodel.export_fixtures
+
+which rewrites `src/ocr/testdata/model_parity.json` (input-crop hashes, decoded readings, and three full logit samples for the screenshots in `tests/fixtures/overlap_samples/` and `tests/fixtures/model_parity/`). Run `GAKUMAS_NO_MANIFEST=1 cargo test ocr::model` from the repository root — it must pass — and commit the models, cards, and fixture together. A new model reaches users only through a new app release.

@@ -3,6 +3,7 @@ pub mod preprocess;
 pub mod engine;
 pub mod extract;
 pub mod reconcile;
+pub mod model;
 
 pub use setup::ensure_tesseract;
 pub use preprocess::threshold_bright_pixels;

@@ -19,8 +19,9 @@ To see it working at the end: run an automation series against the game, then op
 - [x] (2026-11-18 17:35Z) Branch `feature/custom-ocr-model` created from up-to-date `main`; this plan drafted.
 - [x] (2026-11-18 19:00Z) M1: training pipeline in `ml/ocr_model/` (prep, labels, overrides, train, export, disagreement renders) — committed 2c0739f.
 - [x] (2026-11-19 05:30Z) M1: two-model split (D14), schedule fix (D15), RAM-loaded crops; row_v1 (holdout 99.94%) and total_v1 (99.97%) trained and exported; checksum `hint` tool added.
-- [ ] M1: first adjudication pass (completed: 100 row disagreements hinted, verdicts proposed — 97 pred, 3 label; remaining: human confirmation, `apply`, retrain both models with overrides, copy .onnx to `resources/model/`).
-- [ ] M2: tract-onnx spike — Rust loads the ONNX, logits match Python within tolerance; LFS-pointer guard test.
+- [x] (2026-11-19 09:00Z) M1: Codex review (3 rounds, all findings accepted; D16, D17) — fixes committed b4734f2.
+- [x] (2026-11-19 09:20Z) M1: first adjudication pass — 97 pred / 3 label verdicts user-approved, applied (5a3637e); re-prep with fixed-width inputs; row_v2 and total_v2 retrained (3 epochs, foreground — see Surprises) and shipped to `resources/model/` via LFS. M1 complete.
+- [x] (2026-11-20 07:30Z) M2: tract-onnx spike — `src/ocr/model.rs` embeds both models, preprocessing byte-identical to Python on 42 fixture crops (incl. a new 720x1280 fixture `tests/fixtures/model_parity/`), logits within 1e-3 of ONNX Runtime, decoded text identical, LFS-pointer guard; release timing row 17.6 ms / total 10.9 ms per crop (criterion < 20 ms). Greedy CTC decoding and `read_region` pulled forward from M3. Promotion criterion met — tract kept (D4).
 - [ ] M3: Rust model engine in `src/ocr/model.rs` producing a `StageReadout` and feeding `reconcile_stage`.
 - [ ] M4: offline replay gate passes (numbers recorded here).
 - [ ] M5: developer-mode 「ラベル修正を適用」 button on the 設定 tab applies overrides to past sessions.
@@ -73,6 +74,14 @@ To see it working at the end: run an automation series against the game, then op
 
 - Observation: with memory-mapped crops the training process's working set reached ~7 GB (mapped pages stay resident) and the host's memory guard killed the run; reading only the needed kind's array into RAM caps it at 3.6–3.7 GB for the totals run.
   Evidence: total_v1 monitor lines `[max python WS 3.6 GB]` every epoch.
+
+- Observation: after the 97 overrides, row_v2 reads 17988/17988 held-out rows, 440/441 human-checked, and disagrees with 7 of 110,496 training rows; total_v2 reads every row of every group (0 wrong). Caveat: the 11 held-out overrides were adjudicated from row_v1's own disagreements (with checksum and visual evidence), so the 100% holdout figure is partly circular; the M4 replay gate compares engines against the same adjudicated truth instead. All 8 remaining row misses are scores ≥ 2,000,000 whose leading "2," the row model drops, reads as "1,", or merges into the neighbour (the training data has very few such scores); the labels are right in every case, the total model reads those totals correctly, and a lost leading digit is a corruption class `reconcile.rs` repairs, so these should surface as repaired/flagged, not silent errors — M4 measures it. Follow-up if M4 shows it matters: more ≥ 2M examples or synthetic leading-digit augmentation.
+  Evidence: `resources/model/scorerow.card.json`, `stagetotal.card.json`; `data/runs/row_v2/wrong_*.json`.
+
+- Observation: even with RAM-loaded crops the row run peaks around 5 GB (2.6 GB array + PyTorch/CUDA), and the harness's memory guard killed a background retrain while the game and other apps were open. Converged models need only 3 epochs (held-out accuracy did not move from epoch 1 to 7 in v1; v2 hit 100% at epoch 0), which fits a foreground command (row ~7 min, total ~5 min), and foreground commands are not reaped. Retrains now run that way.
+
+- Observation (M2): tract-onnx 0.23 changed its API from what older examples show — `into_runnable()` returns `Arc<TypedRunnableModel>` (no `SimplePlan` in the prelude) and tensors are read with `to_plain_array_view`. More importantly, the dynamo ONNX exporter annotates every intermediate and output tensor with the symbolic dimensions it was exported with ("h", "w"), and tract refuses to unify those with a concrete input fact (`Impossible to unify Sym(h) with Val(28)`). Loading with `.with_ignore_value_info(true).with_ignore_output_shapes(true)` lets the fixed input size drive inference; outputs then match ONNX Runtime within 1e-3 on all fixture logits.
+  Evidence: `GAKUMAS_NO_MANIFEST=1 cargo test ocr::model` → 7 passed (preprocessing SHA-256 identical on all 42 fixture crops; decoded text and confidence identical; logits within tolerance); each test shown red by breaking luma rounding, scaling logits by 1.01, and swapping a model for an LFS pointer.
 
 - Observation: the stage total and the bonus are both determined by the score row: `stage_total = c1 + c2 + c3 + floor(max(c1,c2,c3) / 5)` and `bonus = floor(max / 5)` (see `src/ocr/reconcile.rs`, module doc). Training labels for total crops can therefore be computed from CSV rows with no OCR at all.
 
@@ -154,7 +163,7 @@ To see it working at the end: run an automation series against the game, then op
 
 ## Outcomes & Retrospective
 
-(Not started.)
+M1 (2026-11-19): the training pipeline exists and is reproducible (`ml/ocr_model/`, 66 pytest tests, README retrain procedure), and two models ship in `resources/model/` (4.7 MB each, LFS). Acceptance (≥ 99.8% held-out rows and totals) is met: row_v2 100% / total_v2 100% on held-out sessions, with the circularity caveat in Surprises. The most valuable by-product was finding that the current solver's exact-checksum "repairs" are sometimes wrong (97 corrected stages, including human-checked ones). Lessons: a shared model across crop kinds failed through BatchNorm statistics, not capacity; CTC's all-blank phase made the first schedule look like a broken pipeline; three Codex review rounds hardened the override write path that will later rewrite user data. Remaining: M2–M7.
 
 
 ## Context and Orientation

@@ -37,6 +37,8 @@ dirs = "5.0"
 regex = "1.10"
 zip = "2.2"
 tempfile = "3.14"
+# Project-trained OCR models, run on the CPU in pure Rust (docs/EXECPLAN_CUSTOM_OCR_MODEL.md D4).
+tract-onnx = "0.23"
 
 # Statistics & Charts (Phase 4)
 plotters = "0.3"
