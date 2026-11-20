@@ -243,9 +243,14 @@ pub struct AutomationConfig {
     /// Maximum number of click retry attempts if button is still visible (default 3)
     #[serde(default = "default_max_click_retries")]
     pub max_click_retries: u32,
-    /// Developer mode: when enabled, runs as tray app with advanced features
+    /// Developer mode: adds developer-only controls to the GUI (e.g. the 設定 tab's
+    /// 「ラベル修正を適用」 section). Does NOT select the tray app — see `legacy_tray`.
     #[serde(default)]
     pub developer_mode: bool,
+    /// Start the legacy Win32 tray app (calibration wizard, region preview, OCR test,
+    /// reference capture, click-test hotkeys) instead of the GUI (`docs/adr/0003`).
+    #[serde(default)]
+    pub legacy_tray: bool,
 }
 
 fn default_score_regions() -> [RelativeRect; 3] {
@@ -407,6 +412,7 @@ impl Default for AutomationConfig {
             detection_confirm_count: default_detection_confirm_count(),
             max_click_retries: default_max_click_retries(),
             developer_mode: false,
+            legacy_tray: false,
         }
     }
 }

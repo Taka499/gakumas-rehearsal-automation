@@ -1010,6 +1010,13 @@ impl GuiApp {
     /// (now updated) exe and exit this process. The child inherits this
     /// process's admin elevation, so no extra UAC prompt appears.
     fn handle_restart(&mut self) {
+        // Spawning the new exe now would run it alongside a still-running
+        // label-override apply (exit itself is deferred). Ignore the click and
+        // keep the update state, so the 再起動 button stays for a later retry.
+        if self.settings.overrides.pending.is_some() {
+            crate::log("GUI: restart ignored while the label-override apply runs");
+            return;
+        }
         let spawn = std::env::current_exe()
             .and_then(|exe| std::process::Command::new(exe).spawn());
         match spawn {
@@ -1033,8 +1040,21 @@ impl eframe::App for GuiApp {
         // Handle global hotkey events
         self.handle_hotkey_events();
 
+        // Collect a finished 「ラベル修正を適用」 run (設定 tab, developer mode).
+        self.poll_apply_overrides(ctx);
+
+        // An exit (tray Exit, window close, update restart) while 「ラベル修正を適用」
+        // runs is deferred until the worker finishes, so a batch is never cut off
+        // between a session's two CSV writes. The poll above keeps repainting.
+        let applying = self.settings.overrides.pending.is_some();
+        if applying && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.exit_requested = true;
+            crate::log("GUI: exit deferred until the label-override apply finishes");
+        }
+
         // Check if exit was requested from tray menu
-        if self.exit_requested {
+        if self.exit_requested && !applying {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -1148,9 +1168,16 @@ impl eframe::App for GuiApp {
             // Tab strip (実行 / 設定). `self.tab` is a plain field, so mutating it
             // here does not conflict with the status match below.
             ui.add_space(4.0);
+            // Locked while 「ラベル修正を適用」 rewrites CSVs: everything that could
+            // touch the same files (start/resume/extend, the review window) lives
+            // on 実行, so staying on 設定 keeps the bulk rewrite exclusive.
+            let applying = self.settings.overrides.pending.is_some();
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, MainTab::Run, "実行");
-                ui.selectable_value(&mut self.tab, MainTab::Settings, "設定");
+                ui.add_enabled_ui(!applying, |ui| {
+                    ui.selectable_value(&mut self.tab, MainTab::Run, "実行")
+                        .on_disabled_hover_text("ラベル修正の適用が終わるまでお待ちください");
+                    ui.selectable_value(&mut self.tab, MainTab::Settings, "設定");
+                });
             });
             match &self.state.update {
                 UpdateUiState::Idle => {}
@@ -1233,24 +1260,28 @@ impl eframe::App for GuiApp {
             // side panels are not drawn; that is safe because the live panel's
             // viewport-resize logic keys on `show_live_chart`, not on drawing.
             let file_state = crate::automation::config_file_state();
-            let mut save = false;
+            // Read the flag and drop the guard at once (see main()).
+            let developer_mode = crate::automation::get_config().developer_mode;
+            let review_open = self.review.is_open();
+            let mut action = settings::SettingsAction::None;
             egui::CentralPanel::default().show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let action = settings::render(
+                        action = settings::render(
                             ui,
                             &mut self.settings,
                             automation_running,
                             &file_state,
+                            developer_mode,
+                            review_open,
                         );
-                        if action == settings::SettingsAction::Save {
-                            save = true;
-                        }
                     });
             });
-            if save {
-                self.handle_save_settings();
+            match action {
+                settings::SettingsAction::Save => self.handle_save_settings(),
+                settings::SettingsAction::ApplyOverrides => self.handle_apply_overrides(),
+                settings::SettingsAction::None => {}
             }
         } else {
             // Left: the rehearsal-page guide image (fixed width).
@@ -1375,6 +1406,49 @@ impl GuiApp {
             Err(e) => {
                 crate::log(&format!("Failed to save config.json: {}", e));
                 self.settings.error = Some(format!("⚠ 保存に失敗しました: {}", e));
+            }
+        }
+    }
+
+    /// 「ラベル修正を適用」 on the 設定 tab (developer mode): apply
+    /// `label_overrides.csv` to past sessions on a worker thread — rewriting CSVs
+    /// and regenerating charts for dozens of sessions would freeze the window.
+    /// `poll_apply_overrides` collects the result.
+    fn handle_apply_overrides(&mut self) {
+        let path = std::path::PathBuf::from(self.settings.overrides.path.trim());
+        let output_dir = crate::paths::get_output_dir();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.settings.overrides.pending = Some(rx);
+        self.settings.overrides.last = None;
+        crate::log(&format!("Applying label overrides from {}", path.display()));
+        std::thread::spawn(move || {
+            let _ = tx.send(run_apply_overrides(&path, &output_dir));
+        });
+    }
+
+    /// Picks up a finished 「ラベル修正を適用」 run; while one is pending, keeps
+    /// repainting so the result shows without input. If the latest session was
+    /// rewritten, refresh what the 実行 tab shows from its CSV.
+    fn poll_apply_overrides(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.settings.overrides.pending else { return };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.settings.overrides.pending = None;
+                if let Some(latest) = self.state.latest_session_path.clone() {
+                    if result.sessions_seen.contains(&latest) {
+                        self.state.attention_counts = Some(Self::count_attention(&latest));
+                        crate::automation::runner::reload_live_scores_from_csv(&latest);
+                        self.live_chart.invalidate();
+                    }
+                }
+                self.settings.overrides.last = Some((result.message, result.failed));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.settings.overrides.pending = None;
+                self.settings.overrides.last = Some(("⚠ 適用処理が異常終了しました（ログを確認）".into(), true));
             }
         }
     }
@@ -1606,4 +1680,63 @@ unsafe extern "system" fn hotkey_window_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::DefWindowProcW;
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// The worker-thread body of 「ラベル修正を適用」: read and strictly parse the
+/// overrides file, apply it to the sessions under `output_dir`, regenerate the
+/// charts of every rewritten session, and summarise (docs/EXECPLAN_CUSTOM_OCR_MODEL.md, M5).
+fn run_apply_overrides(path: &std::path::Path, output_dir: &std::path::Path) -> settings::OverridesResult {
+    use crate::automation::label_overrides::{apply_to_sessions, parse_overrides};
+    let failed = |message: String| {
+        crate::log(&message);
+        settings::OverridesResult { message, failed: true, sessions_seen: Vec::new() }
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return failed(format!("⚠ {} を読み込めません: {}", path.display(), e)),
+    };
+    let overrides = match parse_overrides(&text) {
+        Ok(o) => o,
+        Err(e) => return failed(format!("⚠ label_overrides.csv の形式が不正なため何も変更していません: {e:#}")),
+    };
+    let report = apply_to_sessions(output_dir, &overrides);
+    for f in &report.failures {
+        crate::log(&format!("Label overrides: failed for {f}"));
+    }
+    // Regenerate charts for every rewritten session, plus any named session whose
+    // statistics are older than its results.csv: that retries a chart run that
+    // failed on an earlier press (which then had no rows left to change).
+    let mut chart_failures = 0;
+    for session in &report.sessions_seen {
+        if !report.sessions_changed.contains(session) && !charts_out_of_date(session) {
+            continue;
+        }
+        if let Err(e) = crate::analysis::generate_analysis_for_session(session) {
+            chart_failures += 1;
+            crate::log(&format!("Label overrides: chart regeneration failed for {}: {}", session.display(), e));
+        }
+    }
+    let message = settings::overrides_message(&report, chart_failures);
+    crate::log(&format!("Label overrides: {message} ({} overrides in file)", overrides.len()));
+    settings::OverridesResult {
+        message,
+        failed: !report.failures.is_empty() || chart_failures > 0,
+        sessions_seen: report.sessions_seen,
+    }
+}
+
+/// Whether a session's `statistics.json` (written last by chart generation) is
+/// missing, older than its `results.csv`, or not valid JSON (a failed write can
+/// leave a truncated file that is newer than the CSV).
+fn charts_out_of_date(session: &std::path::Path) -> bool {
+    let mtime = |name: &str| std::fs::metadata(session.join(name)).and_then(|m| m.modified()).ok();
+    let stale = match (mtime("results.csv"), mtime("statistics.json")) {
+        (Some(results), Some(stats)) => stats < results,
+        _ => true,
+    };
+    stale
+        || std::fs::read_to_string(session.join("statistics.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .is_none()
 }

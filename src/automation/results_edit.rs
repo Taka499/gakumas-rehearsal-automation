@@ -149,6 +149,52 @@ pub fn save_review_rows(session_dir: &Path, rows: &[ReviewRow]) -> Result<()> {
     Ok(())
 }
 
+/// Number of data lines in `results.csv` (non-empty, header excluded). Compared
+/// with `load_review_rows(..).len()` it reveals rows the loader skipped — which a
+/// later `save_review_rows` would drop from both files.
+pub fn count_result_records(session_dir: &Path) -> Result<usize> {
+    let path = results_path(session_dir);
+    let content = std::fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    Ok(content
+        .lines()
+        .enumerate()
+        .filter(|(i, l)| !l.trim().is_empty() && !(*i == 0 && l.starts_with("iteration,")))
+        .count())
+}
+
+/// How `rehearsal_data.csv` relates to `results.csv`'s rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawState {
+    /// Same rows, same nine scores each (compared as numbers).
+    InSync,
+    /// Same number of rows but some scores differ: the signature of a save that
+    /// replaced `results.csv` and failed before replacing `rehearsal_data.csv`
+    /// (saves never change the row count). Safe to rewrite from `results.csv`.
+    StaleValues,
+    /// Different row count, or the file is missing/unreadable. Live capture can
+    /// legitimately leave extra raw rows (`ocr_worker` still appends the raw line
+    /// when the `results.csv` append fails), so rewriting would delete data.
+    Mismatch,
+}
+
+/// Compares `rehearsal_data.csv` with `rows` (see [`RawState`]).
+pub fn raw_state(session_dir: &Path, rows: &[ReviewRow]) -> RawState {
+    let Ok(content) = std::fs::read_to_string(raw_path(session_dir)) else {
+        return RawState::Mismatch;
+    };
+    let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() != rows.len() {
+        return RawState::Mismatch;
+    }
+    let same = lines.iter().zip(rows).all(|(line, r)| {
+        let vals: Vec<Option<u32>> = line.split(',').map(|v| v.trim().parse().ok()).collect();
+        let want: Vec<Option<u32>> = r.scores.iter().flatten().map(|&v| Some(v)).collect();
+        vals == want
+    });
+    if same { RawState::InSync } else { RawState::StaleValues }
+}
+
 /// Writes `content` to `path` via a sibling temp file and an atomic rename, so an
 /// interrupted write never truncates the existing file.
 fn write_atomic(path: &Path, content: &str) -> Result<()> {

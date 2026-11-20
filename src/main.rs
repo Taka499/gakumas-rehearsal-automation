@@ -179,13 +179,13 @@ fn main() -> Result<()> {
     // Load configuration
     automation::init_config();
 
-    // Check if developer mode is enabled. Read the flag and drop the guard at
-    // once: binding `get_config()` here would hold the read lock across the
-    // whole GUI event loop and deadlock the 設定 tab's first save.
-    let developer_mode = automation::get_config().developer_mode;
-    if developer_mode {
-        // Run as system tray application (developer mode)
-        log("Developer mode enabled - running tray application");
+    // Check which startup path is selected (docs/adr/0003). Read the flag and
+    // drop the guard at once: binding `get_config()` here would hold the read
+    // lock across the whole GUI event loop and deadlock the 設定 tab's first save.
+    let legacy_tray = automation::get_config().legacy_tray;
+    if legacy_tray {
+        // Run as the legacy system tray application (calibration and test tools)
+        log("legacy_tray enabled - running tray application");
         run_tray_app()
     } else {
         // Run GUI application (normal mode)

@@ -7,8 +7,15 @@
 //! config global; this module stays free of it so its conversions are unit
 //! testable. Values apply from the next automation invocation, so the
 //! controls are disabled while a series runs.
+//!
+//! With `developer_mode` on, the page also shows the 「ラベル修正を適用」
+//! section (docs/EXECPLAN_CUSTOM_OCR_MODEL.md, D8/D19): it writes the
+//! adjudicated corrections in `label_overrides.csv` into past sessions' CSVs
+//! (`automation::label_overrides`). `GuiApp::handle_apply_overrides` runs the
+//! work on a worker thread; this module only holds the panel state.
 
 use std::ops::RangeInclusive;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -86,6 +93,29 @@ pub struct SettingsPage {
     pub saved_toast: Option<Instant>,
     /// Last save failure, shown inline until the next successful save.
     pub error: Option<String>,
+    /// The developer-only 「ラベル修正を適用」 section.
+    pub overrides: OverridesPanel,
+}
+
+/// Outcome of one 「ラベル修正を適用」 run, sent back from the worker thread.
+pub struct OverridesResult {
+    /// The Japanese status line shown under the button.
+    pub message: String,
+    /// Whether the run failed outright (file unreadable or malformed).
+    pub failed: bool,
+    /// Every existing session the file names (any of them may have changed,
+    /// even when its save failed half-way), so the 実行 tab refreshes from them.
+    pub sessions_seen: Vec<std::path::PathBuf>,
+}
+
+/// State of the 「ラベル修正を適用」 section.
+pub struct OverridesPanel {
+    /// Path of `label_overrides.csv` (editable).
+    pub path: String,
+    /// Set while the worker thread runs; the button is disabled meanwhile.
+    pub pending: Option<Receiver<OverridesResult>>,
+    /// The last run's status line and whether it failed.
+    pub last: Option<(String, bool)>,
 }
 
 impl SettingsPage {
@@ -97,6 +127,13 @@ impl SettingsPage {
             saved: current,
             saved_toast: None,
             error: None,
+            overrides: OverridesPanel {
+                path: crate::automation::label_overrides::default_overrides_path(crate::paths::get_exe_dir())
+                    .to_string_lossy()
+                    .into_owned(),
+                pending: None,
+                last: None,
+            },
         }
     }
 
@@ -127,16 +164,22 @@ pub enum SettingsAction {
     None,
     /// 保存 was clicked: write `page.edit` to disk, then to the config global.
     Save,
+    /// 「ラベル修正を適用」 was clicked (developer mode only).
+    ApplyOverrides,
 }
 
 /// Draws the page. `running` disables the controls (values only apply from
 /// the next invocation); an `Unparseable` `file_state` disables 保存 so a
 /// hand-maintained file that failed to parse is never overwritten.
+/// `developer_mode` shows the 「ラベル修正を適用」 section; `review_open`
+/// disables its button (the review window would later overwrite the CSVs).
 pub fn render(
     ui: &mut egui::Ui,
     page: &mut SettingsPage,
     running: bool,
     file_state: &ConfigFileState,
+    developer_mode: bool,
+    review_open: bool,
 ) -> SettingsAction {
     let mut action = SettingsAction::None;
     let unparseable = matches!(file_state, ConfigFileState::Unparseable(_));
@@ -243,7 +286,95 @@ pub fn render(
         ui.label(egui::RichText::new(err).color(egui::Color32::RED).small());
     }
 
+    if developer_mode && render_overrides(ui, &mut page.overrides, running, review_open) {
+        action = SettingsAction::ApplyOverrides;
+    }
+
     action
+}
+
+/// The developer-only 「ラベル修正を適用」 section; returns true on a click.
+fn render_overrides(ui: &mut egui::Ui, panel: &mut OverridesPanel, running: bool, review_open: bool) -> bool {
+    let busy = panel.pending.is_some();
+    let mut clicked = false;
+    ui.add_space(24.0);
+    ui.separator();
+    ui.heading("開発者向け: ラベル修正");
+    ui.label(
+        egui::RichText::new(
+            "label_overrides.csv の確定済み修正を過去のセッションの結果CSVへ書き込み、グラフを再生成します（変更した行は manual、値が同じ要確認行は verified になります）",
+        )
+        .small()
+        .weak(),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label("ファイル");
+        ui.add_enabled(
+            !busy,
+            egui::TextEdit::singleline(&mut panel.path).desired_width(520.0),
+        );
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let enabled = !running && !busy && !review_open && !panel.path.trim().is_empty();
+        let button = ui.add_enabled(enabled, egui::Button::new("ラベル修正を適用"));
+        let button = if running {
+            button.on_disabled_hover_text("実行中は適用できません")
+        } else if review_open {
+            button.on_disabled_hover_text("結果の確認・修正ウィンドウを閉じてから適用してください")
+        } else {
+            button
+        };
+        if button.clicked() {
+            clicked = true;
+        }
+        if busy {
+            ui.spinner();
+            ui.label("適用中…");
+        }
+    });
+    if let Some((msg, failed)) = &panel.last {
+        let color = if *failed {
+            egui::Color32::RED
+        } else {
+            egui::Color32::from_rgb(0x2e, 0x7d, 0x32)
+        };
+        ui.label(egui::RichText::new(msg).color(color));
+    }
+    clicked
+}
+
+/// The status line for a finished run (pure, unit-tested).
+pub fn overrides_message(report: &crate::automation::label_overrides::ApplyReport, chart_failures: usize) -> String {
+    let mut msg = format!(
+        "{}セッションの{}行を更新しました",
+        report.sessions_changed.len(),
+        report.rows_changed
+    );
+    let mut notes = Vec::new();
+    if report.missing_sessions > 0 {
+        notes.push(format!("見つからないセッション {}", report.missing_sessions));
+    }
+    if report.unmatched > 0 {
+        notes.push(format!("該当する行がない修正 {}", report.unmatched));
+    }
+    if report.ambiguous > 0 {
+        notes.push(format!("同じスクリーンショットの行が複数あり未適用 {}", report.ambiguous));
+    }
+    if report.resynced > 0 {
+        notes.push(format!("rehearsal_data.csv を再同期 {}", report.resynced));
+    }
+    if !report.failures.is_empty() {
+        notes.push(format!("失敗 {}（ログを確認）", report.failures.len()));
+    }
+    if chart_failures > 0 {
+        notes.push(format!("グラフ再生成の失敗 {}（ログを確認、もう一度押すと再試行）", chart_failures));
+    }
+    if !notes.is_empty() {
+        msg.push_str(&format!("（{}）", notes.join("、")));
+    }
+    msg
 }
 
 #[cfg(test)]
@@ -304,6 +435,23 @@ mod tests {
         let mut cfg = AutomationConfig::default();
         t.apply_to(&mut cfg);
         assert_eq!(TimingSettings::from_config(&cfg), t);
+    }
+
+    #[test]
+    fn overrides_message_lists_only_nonzero_notes() {
+        use crate::automation::label_overrides::ApplyReport;
+        let mut r = ApplyReport {
+            rows_changed: 214,
+            sessions_changed: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        assert_eq!(overrides_message(&r, 0), "2セッションの214行を更新しました");
+        r.missing_sessions = 1;
+        r.failures.push("x".into());
+        assert_eq!(
+            overrides_message(&r, 1),
+            "2セッションの214行を更新しました（見つからないセッション 1、失敗 1（ログを確認）、グラフ再生成の失敗 1（ログを確認、もう一度押すと再試行））"
+        );
     }
 
     #[test]
