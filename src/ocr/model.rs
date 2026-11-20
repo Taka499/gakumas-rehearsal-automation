@@ -21,7 +21,9 @@ use image::{ImageBuffer, Rgba};
 use tract_onnx::prelude::*;
 
 use super::preprocess::crop_region;
-use crate::automation::config::RelativeRect;
+use super::reconcile::{reconcile_stage, reconstruct_from_digits, Recovery};
+use super::StageReadout;
+use crate::automation::config::{OcrRegions, RelativeRect};
 
 /// The score-row model (Git LFS: `resources/model/scorerow.onnx`).
 static SCOREROW_ONNX: &[u8] = include_bytes!("../../resources/model/scorerow.onnx");
@@ -199,6 +201,110 @@ pub fn read_region(
     Ok(greedy_decode(&run_logits(kind, &crop)?))
 }
 
+/// A decoded score row → three values (`-` = empty slot = 0), or `None` unless
+/// it is exactly three space-separated tokens.
+pub fn parse_row(text: &str) -> Option<[u32; 3]> {
+    let toks: Vec<&str> = text.split(' ').collect();
+    if toks.len() != 3 {
+        return None;
+    }
+    let mut out = [0u32; 3];
+    for (slot, tok) in out.iter_mut().zip(&toks) {
+        *slot = match *tok {
+            "-" => 0,
+            t if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) => t.parse().ok()?,
+            _ => return None,
+        };
+    }
+    Some(out)
+}
+
+/// A decoded stage total → its value, or `None` unless it is a plain number.
+pub fn parse_total(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Turn one stage's decoded readings into final scores and a recovery flag.
+///
+/// A row of three values goes through `reconcile_stage` against the total (the
+/// checksum; the bonus is no longer read — plan D2). A row that is not three
+/// tokens (typically two numbers merged, the separating space lost) is rebuilt
+/// from its digit stream by `reconstruct_from_digits`, guided by the total. If
+/// neither yields anything the stage is `Flagged` with zeros.
+pub fn stage_from_readings(row_text: &str, total_text: &str) -> ([u32; 3], Option<u32>, Recovery) {
+    let total = parse_total(total_text);
+    let (scores, flag) = match parse_row(row_text) {
+        Some(raw) => reconcile_stage(raw, total, None),
+        None => reconstruct_from_digits(row_text, total, None).unwrap_or(([0; 3], Recovery::Flagged)),
+    };
+    (scores, total, flag)
+}
+
+/// High-level model OCR: screenshot → per-stage readout (replaces the Tesseract
+/// `ocr_screenshot`; same return type so callers are unchanged). `bonuses` are
+/// always `None` (plan D2).
+pub fn ocr_screenshot_model(
+    img: &ImageBuffer<Rgba<u8>, Vec<u8>>,
+    regions: &OcrRegions,
+) -> Result<StageReadout> {
+    let (readout, raw) = read_screenshot_model(img, regions)?;
+    for s in 0..3 {
+        let r = &raw[s];
+        let what = match readout.flags[s] {
+            Recovery::Ok => "ok".to_string(),
+            Recovery::Repaired => format!("REPAIRED from {:?}", r.row_text),
+            Recovery::Flagged => format!("FLAGGED, read {:?}", r.row_text),
+        };
+        crate::log(&format!(
+            "OCR stage {}: scores={:?} total={:?} ({what}) [model conf row {:.2} total {:.2}]",
+            s + 1,
+            readout.scores[s],
+            readout.totals[s],
+            r.row_conf,
+            r.total_conf
+        ));
+    }
+    Ok(readout)
+}
+
+/// What the two models read for one stage, before reconciliation.
+#[derive(Clone, Debug, Default)]
+pub struct RawStage {
+    pub row_text: String,
+    pub row_conf: f32,
+    pub total_text: String,
+    pub total_conf: f32,
+}
+
+/// `ocr_screenshot_model` without logging, also returning the raw model readings.
+/// Used directly by the offline replay (`ocr_model_replay`), which reads thousands
+/// of screenshots and must not flood the log.
+pub fn read_screenshot_model(
+    img: &ImageBuffer<Rgba<u8>, Vec<u8>>,
+    regions: &OcrRegions,
+) -> Result<(StageReadout, [RawStage; 3])> {
+    let mut readout = StageReadout {
+        scores: [[0; 3]; 3],
+        totals: [None; 3],
+        bonuses: [None; 3],
+        flags: [Recovery::Ok; 3],
+    };
+    let mut raw: [RawStage; 3] = Default::default();
+    for s in 0..3 {
+        let (row_text, row_conf) = read_region(img, &regions.score[s], CropKind::Row)?;
+        let (total_text, total_conf) = read_region(img, &regions.total[s], CropKind::Total)?;
+        let (scores, total, flag) = stage_from_readings(&row_text, &total_text);
+        readout.scores[s] = scores;
+        readout.totals[s] = total;
+        readout.flags[s] = flag;
+        raw[s] = RawStage { row_text, row_conf, total_text, total_conf };
+    }
+    Ok((readout, raw))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,5 +470,130 @@ mod tests {
             }
             println!("{kind:?}: {:.1} ms per crop", t.elapsed().as_secs_f64() * 1000.0 / 20.0);
         }
+    }
+
+    #[test]
+    fn parse_row_and_total() {
+        assert_eq!(parse_row("50139 50796 78889"), Some([50139, 50796, 78889]));
+        assert_eq!(parse_row("323424 - -"), Some([323424, 0, 0]));
+        for bad in ["7637042812 219466", "1 2 3 4", "1  2 3", "", "1 2 x"] {
+            assert_eq!(parse_row(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_total("195601"), Some(195601));
+        for bad in ["", "1 2", "12-", "99999999999"] {
+            assert_eq!(parse_total(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn clean_row_matching_total_is_ok() {
+        // sample_rehearsal_result_page.png stage 1: 50,139 50,796 78,889 -> 195,601 Pt
+        assert_eq!(stage_from_readings("50139 50796 78889", "195601"), ([50139, 50796, 78889], Some(195601), Recovery::Ok));
+    }
+
+    #[test]
+    fn merged_row_is_rebuilt_from_digits_with_the_total() {
+        // A real row_v1 holdout miss: "229668 76370 42812" read with the last space lost.
+        let total = 229668 + 76370 + 42812 + 229668 / 5;
+        let (scores, t, flag) = stage_from_readings("229668 7637042812", &total.to_string());
+        assert_eq!((scores, t), ([229668, 76370, 42812], Some(total)));
+        assert_ne!(flag, Recovery::Flagged);
+    }
+
+    #[test]
+    fn unreadable_row_without_total_is_flagged() {
+        assert_eq!(stage_from_readings("229668 7637042812", ""), ([0; 3], None, Recovery::Flagged));
+        assert_eq!(stage_from_readings("", "195601").2, Recovery::Flagged);
+    }
+
+    /// The overlap fixtures the Tesseract e2e test (`ocr_overlap_recovery_e2e`)
+    /// pins, read by the models. Tesseract needed the solver for five of six;
+    /// the models read every one directly (`Ok`). Not `#[ignore]`d: no
+    /// Tesseract involved, ~0.5 s.
+    #[test]
+    fn model_reads_overlap_fixtures_and_720_capture() {
+        crate::automation::config::init_config();
+        let cfg: AutomationConfig =
+            serde_json::from_str(&std::fs::read_to_string(repo().join("config.json")).unwrap()).unwrap();
+        let regions = cfg.ocr_regions();
+        let stage2: [(&str, [u32; 3]); 6] = [
+            ("tests/fixtures/overlap_samples/003_20260618_101738.png", [1327533, 1151661, 0]),
+            ("tests/fixtures/overlap_samples/005_20260618_101804.png", [1083349, 1062741, 0]),
+            ("tests/fixtures/overlap_samples/gakumas_20260618_102842.png", [1172665, 1161196, 1093518]),
+            ("tests/fixtures/overlap_samples/gakumas_20260618_102623.png", [912127, 1171024, 1004816]),
+            ("tests/fixtures/overlap_samples/iter009_two_collisions.png", [1314245, 1206537, 1103897]),
+            ("tests/fixtures/overlap_samples/iter018_single_collision.png", [1240513, 1178565, 455013]),
+        ];
+        for (path, want) in stage2 {
+            let r = ocr_screenshot_model(&load_png(path), &regions).unwrap();
+            assert_eq!((r.scores[1], r.flags[1]), (want, Recovery::Ok), "{path}");
+            assert_eq!(r.bonuses, [None; 3]);
+        }
+        let r = ocr_screenshot_model(&load_png("tests/fixtures/model_parity/720x1280_001_20260621_153829.png"), &regions).unwrap();
+        assert_eq!(r.scores, [[287405, 295752, 490577], [954919, 804199, 589858], [439154, 422280, 496620]]);
+        assert_eq!(r.flags, [Recovery::Ok; 3]);
+        assert_eq!(r.totals, [Some(1171849), Some(2539959), Some(1457378)]);
+    }
+
+    /// M4 offline replay (docs/EXECPLAN_CUSTOM_OCR_MODEL.md § Plan of Work): read every
+    /// screenshot listed in `$GAKUMAS_REPLAY_IN` (a JSON array of image paths, written by
+    /// `python -m ocrmodel.replay prepare`) with the shipping engine — models + reconcile —
+    /// and write the per-stage results to `$GAKUMAS_REPLAY_OUT` for `ocrmodel.replay report`.
+    #[test]
+    #[ignore]
+    fn ocr_model_replay() {
+        let input = std::env::var("GAKUMAS_REPLAY_IN").expect("set GAKUMAS_REPLAY_IN");
+        let output = std::env::var("GAKUMAS_REPLAY_OUT").expect("set GAKUMAS_REPLAY_OUT");
+        crate::automation::config::init_config();
+        let cfg: AutomationConfig =
+            serde_json::from_str(&std::fs::read_to_string(repo().join("config.json")).unwrap()).unwrap();
+        let regions = cfg.ocr_regions();
+        let paths: Vec<String> = serde_json::from_str(&std::fs::read_to_string(&input).unwrap()).unwrap();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(1));
+        let started = std::time::Instant::now();
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let read_one = |path: &String| -> serde_json::Value {
+            let result = image::open(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|img| read_screenshot_model(&img.to_rgba8(), &regions));
+            let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n % 500 == 0 {
+                eprintln!("  {n}/{} ({:.0} s)", paths.len(), started.elapsed().as_secs_f32());
+            }
+            match result {
+                Err(e) => serde_json::json!({"path": path, "error": format!("{e:#}")}),
+                Ok((r, raw)) => {
+                    let stages: Vec<_> = (0..3)
+                        .map(|s| {
+                            let flag = match r.flags[s] {
+                                Recovery::Ok => "ok",
+                                Recovery::Repaired => "repaired",
+                                Recovery::Flagged => "flagged",
+                            };
+                            serde_json::json!({
+                                "scores": r.scores[s], "total": r.totals[s], "flag": flag,
+                                "row_text": raw[s].row_text, "row_conf": raw[s].row_conf,
+                                "total_text": raw[s].total_text, "total_conf": raw[s].total_conf,
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({"path": path, "stages": stages})
+                }
+            }
+        };
+        let chunk = paths.len().div_ceil(threads).max(1);
+        let results: Vec<serde_json::Value> = std::thread::scope(|scope| {
+            let handles: Vec<_> = paths
+                .chunks(chunk)
+                .map(|part| scope.spawn(|| part.iter().map(read_one).collect::<Vec<_>>()))
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        std::fs::write(&output, serde_json::to_string(&results).unwrap()).unwrap();
+        eprintln!(
+            "replayed {} screenshots on {threads} threads in {:.0} s -> {output}",
+            results.len(),
+            started.elapsed().as_secs_f32()
+        );
     }
 }

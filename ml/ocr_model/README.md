@@ -49,6 +49,10 @@ Open `data/runs/<name>/sheets/*.png` (each tile shows the screenshot crop, the C
 
 merges the verdicts into `label_overrides.csv`. Commit that file, retrain, and push the corrections into past sessions' CSVs with the app's developer-mode 「ラベル修正を適用」 button on the 設定 tab.
 
+## Replay gate
+
+Before a model replaces the engine in the app, the shipping Rust engine (both models plus `src/ocr/reconcile.rs`) is replayed over every row of the held-out sessions and every human-checked row, and compared with the corrected labels and with the Tesseract results recorded at capture time. Run the commands in the docstring of `src/ocrmodel/replay.py` (`prepare`, then the ignored Rust test `ocr_model_replay`, then `report`). The report prints flagged and silently wrong rows for each engine. It also writes `data/replay/wrong_*.json`, so `disagreements render|hint|apply --run data/replay` adjudicates the stages the model gets wrong and the rows that were never verified. The gate passes when the model flags no more rows than Tesseract did, has zero silently wrong rows, and nothing is left unadjudicated (`docs/EXECPLAN_CUSTOM_OCR_MODEL.md`, M4).
+
 ## Shipping a model
 
 Copy each run's `.onnx` to `resources/model/` and its `model_card.json` beside it as `scorerow.card.json` / `stagetotal.card.json`, then regenerate the Rust parity fixture from the shipped models:
