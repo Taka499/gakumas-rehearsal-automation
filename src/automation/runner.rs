@@ -379,9 +379,11 @@ fn run_automation_loop(
 
     // Spawn OCR worker thread
     let regions = config.ocr_regions();
+    // Developer mode also runs Tesseract as a shadow (docs/EXECPLAN_CUSTOM_OCR_MODEL.md M6).
+    let shadow = config.developer_mode;
     let csv_path_clone = csv_path.clone();
     let ocr_handle = thread::spawn(move || {
-        run_ocr_worker(receiver, csv_path_clone, regions);
+        run_ocr_worker(receiver, csv_path_clone, regions, shadow);
     });
 
     // Create and run state machine, driving the live game window. The lineup

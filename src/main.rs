@@ -619,12 +619,12 @@ fn test_ocr() {
         }
     };
 
-    // Run OCR pipeline
+    // Run OCR pipeline (the model engine, as live automation uses)
     log("Running OCR...");
-    let config = automation::get_config();
-    let threshold = config.ocr_threshold;
+    // Clone the regions and let the config read guard drop at once.
+    let regions = automation::get_config().ocr_regions();
 
-    match ocr::ocr_screenshot(&img, &config.ocr_regions()) {
+    match ocr::model::ocr_screenshot_model(&img, &regions) {
         Ok(readout) => {
             let scores = readout.scores;
             log("OCR succeeded!");
@@ -636,17 +636,7 @@ fn test_ocr() {
             let total: u32 = scores.iter().flat_map(|s| s.iter()).sum();
             log(&format!("Total: {}", total));
         }
-        Err(e) => {
-            log(&format!("OCR failed: {}", e));
-
-            // Try to save preprocessed image for debugging
-            let preprocessed = ocr::threshold_bright_pixels(&img, threshold);
-            if let Err(save_err) = preprocessed.save("debug_preprocessed.png") {
-                log(&format!("Could not save debug image: {}", save_err));
-            } else {
-                log("Saved debug_preprocessed.png for inspection");
-            }
-        }
+        Err(e) => log(&format!("OCR failed: {}", e)),
     }
 }
 

@@ -12,6 +12,7 @@ pub mod detection;
 pub mod input;
 pub mod label_overrides;
 pub mod lineup;
+pub mod ocr_shadow;
 pub mod ocr_worker;
 pub mod queue;
 pub mod results_edit;
