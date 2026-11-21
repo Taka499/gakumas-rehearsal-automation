@@ -8,14 +8,16 @@
 //! desktop compositor (DWM), which the hardware cursor bypasses.
 //!
 //! Per sample: system CPU, memory load and commit; the app's CPU, private
-//! bytes, working set, handles, GDI/USER objects; DWM's CPU; how long
+//! bytes, working set, handles, GDI/USER objects; DWM's CPU (read through the
+//! `\Process(dwm)\% Processor Time` performance counter, because the app cannot
+//! open `dwm.exe` for its process times even when elevated); how long
 //! `DwmFlush` blocks (it returns at the compositor's next present, so a starved
-//! compositor shows up as a long flush); the compositor's frame counter; the
-//! three processes using the most CPU; and whether automation is running.
+//! compositor shows up as a long flush); the three processes using the most CPU
+//! (among those the app can open); and whether automation is running.
 //! When the flush stalls, a `PERF:` warning also goes to the active log (the
 //! session log during a run), at most once a minute.
 //!
-//! Sampling is pure Win32 calls (no PowerShell, no PDH) and costs a few
+//! Sampling is plain Win32/PDH calls (no PowerShell) and costs a few
 //! milliseconds per interval. The formatting and arithmetic are pure functions,
 //! unit-tested; the Win32 reads live in [`Sampler`].
 
@@ -25,7 +27,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
-use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+use windows::core::w;
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::System::Performance::{
+    PdhAddEnglishCounterW, PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_FMT, PDH_FMT_COUNTERVALUE,
+    PDH_FMT_DOUBLE,
+};
+
+/// pdh.h `PDH_FMT_NOCAP100` (not exported by windows 0.58): do not cap a
+/// process counter at 100 % of one processor.
+const PDH_FMT_NOCAP100: PDH_FMT = PDH_FMT(0x0000_8000);
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -52,7 +63,7 @@ const FLUSH_PROBES: usize = 5;
 /// The CSV header (one line per sample).
 pub const HEADER: &str = "timestamp,automation_running,iteration,sys_cpu_pct,mem_load_pct,avail_mb,commit_used_mb,commit_limit_mb,\
 app_cpu_pct,app_private_mb,app_ws_mb,app_handles,app_gdi,app_user,dwm_cpu_pct,\
-dwm_flush_ms_median,dwm_flush_ms_max,dwm_frames,top1,top2,top3";
+dwm_flush_ms_median,dwm_flush_ms_max,top1,top2,top3";
 
 /// One sample, already reduced to display units.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -74,8 +85,6 @@ pub struct Sample {
     pub dwm_cpu_pct: f64,
     pub flush_ms_median: f64,
     pub flush_ms_max: f64,
-    /// Frames the compositor composed since the previous sample.
-    pub dwm_frames: u64,
     /// `name:pid:cpu%` of the busiest processes, most first.
     pub top: Vec<String>,
 }
@@ -118,10 +127,10 @@ pub fn top_n(mut usage: Vec<(String, u32, f64)>, n: usize) -> Vec<String> {
 pub fn format_line(s: &Sample) -> String {
     let top = |i: usize| s.top.get(i).cloned().unwrap_or_default();
     format!(
-        "{},{},{},{:.1},{},{},{},{},{:.1},{},{},{},{},{},{:.1},{:.1},{:.1},{},{},{},{}",
+        "{},{},{},{:.1},{},{},{},{},{:.1},{},{},{},{},{},{:.1},{:.1},{:.1},{},{},{}",
         s.timestamp, s.automation_running as u8, s.iteration, s.sys_cpu_pct, s.mem_load_pct, s.avail_mb,
         s.commit_used_mb, s.commit_limit_mb, s.app_cpu_pct, s.app_private_mb, s.app_ws_mb, s.app_handles,
-        s.app_gdi, s.app_user, s.dwm_cpu_pct, s.flush_ms_median, s.flush_ms_max, s.dwm_frames,
+        s.app_gdi, s.app_user, s.dwm_cpu_pct, s.flush_ms_median, s.flush_ms_max,
         top(0), top(1), top(2),
     )
 }
@@ -153,6 +162,45 @@ fn process_busy(h: HANDLE) -> Option<u64> {
     Some(ft(k) + ft(u))
 }
 
+/// DWM's CPU through PDH (`\Process(dwm)\% Processor Time`, percent of one logical
+/// processor). PDH needs two collections for a rate; the first is taken at
+/// construction. None when the counter is unavailable.
+struct DwmCpu {
+    query: isize,
+    counter: isize,
+}
+
+impl DwmCpu {
+    fn new() -> Option<Self> {
+        let (mut query, mut counter) = (0isize, 0isize);
+        unsafe {
+            if PdhOpenQueryW(None, 0, &mut query) != 0 {
+                return None;
+            }
+            if PdhAddEnglishCounterW(query, w!("\\Process(dwm)\\% Processor Time"), 0, &mut counter) != 0 {
+                return None;
+            }
+            let _ = PdhCollectQueryData(query);
+        }
+        Some(Self { query, counter })
+    }
+
+    /// Percent of one logical processor since the previous read.
+    fn read(&self) -> Option<f64> {
+        let mut value = PDH_FMT_COUNTERVALUE::default();
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0 {
+                return None;
+            }
+            let fmt = PDH_FMT(PDH_FMT_DOUBLE.0 | PDH_FMT_NOCAP100.0);
+            if PdhGetFormattedCounterValue(self.counter, fmt, None, &mut value) != 0 {
+                return None;
+            }
+            Some(value.Anonymous.doubleValue)
+        }
+    }
+}
+
 /// Holds the previous readings the deltas are computed from.
 pub struct Sampler {
     cores: u32,
@@ -161,7 +209,7 @@ pub struct Sampler {
     last_app: u64,
     /// pid → (exe name, busy time) from the previous sample.
     last_procs: HashMap<u32, (String, u64)>,
-    last_dwm_frame: u64,
+    dwm_cpu: Option<DwmCpu>,
 }
 
 impl Sampler {
@@ -172,7 +220,7 @@ impl Sampler {
             last_sys: (0, 0, 0),
             last_app: 0,
             last_procs: HashMap::new(),
-            last_dwm_frame: 0,
+            dwm_cpu: DwmCpu::new(),
         };
         let _ = s.sample(); // prime the deltas
         s
@@ -220,14 +268,6 @@ impl Sampler {
             .collect()
     }
 
-    fn dwm_frame() -> u64 {
-        let mut info = DWM_TIMING_INFO { cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
-        match unsafe { DwmGetCompositionTimingInfo(None, &mut info) } {
-            Ok(()) => info.cFrame,
-            Err(_) => 0,
-        }
-    }
-
     /// Takes one sample (deltas since the previous call).
     pub fn sample(&mut self) -> Sample {
         let now = Instant::now();
@@ -261,21 +301,16 @@ impl Sampler {
 
         let procs = Self::process_times();
         let mut usage = Vec::new();
-        let mut dwm_cpu_pct = 0.0;
         for (pid, (name, busy)) in &procs {
             let Some((_, prev)) = self.last_procs.get(pid) else { continue };
-            let pct = cpu_percent(busy.saturating_sub(*prev), wall, self.cores);
-            if name.eq_ignore_ascii_case("dwm.exe") {
-                dwm_cpu_pct += pct;
-            }
-            usage.push((name.clone(), *pid, pct));
+            usage.push((name.clone(), *pid, cpu_percent(busy.saturating_sub(*prev), wall, self.cores)));
         }
         self.last_procs = procs;
+        // PDH reports percent of ONE logical processor; convert to machine share
+        // like every other CPU column.
+        let dwm_cpu_pct = self.dwm_cpu.as_ref().and_then(DwmCpu::read).map_or(0.0, |p| p / self.cores as f64);
 
         let (flush_ms_median, flush_ms_max) = median_max(&Self::flush_timings());
-        let frame = Self::dwm_frame();
-        let dwm_frames = frame.saturating_sub(self.last_dwm_frame);
-        self.last_dwm_frame = frame;
 
         Sample {
             timestamp: chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
@@ -295,7 +330,6 @@ impl Sampler {
             dwm_cpu_pct,
             flush_ms_median,
             flush_ms_max,
-            dwm_frames,
             top: top_n(usage, 3),
         }
     }
@@ -311,9 +345,16 @@ fn append(path: &Path, line: &str) -> std::io::Result<()> {
     writeln!(f, "{line}")
 }
 
-/// Renames an oversized file to `<name>.1` (replacing the previous generation).
+/// Renames the file to `<name>.1` (replacing the previous generation) when it
+/// is oversized or was written with a different header (older column set), so
+/// rows of two layouts never share a file.
 pub fn rotate(path: &Path, max_bytes: u64) {
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > max_bytes) {
+    let oversized = std::fs::metadata(path).is_ok_and(|m| m.len() > max_bytes);
+    let other_layout = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| t.lines().next().map(|h| h != HEADER))
+        .unwrap_or(false);
+    if oversized || other_layout {
         let old = PathBuf::from(format!("{}.1", path.display()));
         let _ = std::fs::remove_file(&old);
         let _ = std::fs::rename(path, &old);
@@ -398,13 +439,16 @@ mod tests {
     }
 
     #[test]
-    fn rotate_moves_only_oversized_files() {
+    fn rotate_moves_oversized_or_other_layout_files() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(FILE_NAME);
-        std::fs::write(&p, "small").unwrap();
-        rotate(&p, 100);
-        assert!(p.exists());
-        std::fs::write(&p, "x".repeat(200)).unwrap();
+        std::fs::write(&p, format!("{HEADER}\nrow\n")).unwrap();
+        rotate(&p, 1000);
+        assert!(p.exists(), "small current-layout file must stay");
+        std::fs::write(&p, "old,header\nrow\n").unwrap();
+        rotate(&p, 1000);
+        assert!(!p.exists(), "older layout must be set aside");
+        std::fs::write(&p, format!("{HEADER}\n{}", "x".repeat(200))).unwrap();
         rotate(&p, 100);
         assert!(!p.exists() && dir.path().join(format!("{FILE_NAME}.1")).exists());
     }
@@ -418,5 +462,6 @@ mod tests {
         let x = s.sample();
         eprintln!("{HEADER}\n{}", format_line(&x));
         assert!(x.app_private_mb > 0 && x.commit_limit_mb > 0 && x.app_handles > 0);
+        assert!(x.dwm_cpu_pct > 0.0, "DWM CPU should be readable through PDH");
     }
 }
