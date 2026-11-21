@@ -17,6 +17,7 @@ mod feedback;
 mod gui;
 mod ocr;
 mod paths;
+mod perf_monitor;
 mod update;
 
 use anyhow::{anyhow, Result};
@@ -182,6 +183,13 @@ fn main() -> Result<()> {
     // Check which startup path is selected (docs/adr/0003). Read the flag and
     // drop the guard at once: binding `get_config()` here would hold the read
     // lock across the whole GUI event loop and deadlock the 設定 tab's first save.
+    // Developer mode: sample system/app health into logs/perf_monitor.csv
+    // (docs/EXECPLAN_CUSTOM_OCR_MODEL.md D22). Read the flag and drop the guard.
+    let developer_mode = automation::get_config().developer_mode;
+    if developer_mode {
+        perf_monitor::start(&paths::get_logs_dir());
+    }
+
     let legacy_tray = automation::get_config().legacy_tray;
     if legacy_tray {
         // Run as the legacy system tray application (calibration and test tools)
