@@ -171,12 +171,6 @@ fn main() -> Result<()> {
     // Remove leftovers from a previous self-update (<exe>.old, resources.old).
     update::install::cleanup_old_files();
 
-    // Ensure Tesseract is available (extracts from embedded zip if needed)
-    if let Err(e) = ocr::ensure_tesseract() {
-        log(&format!("Warning: Failed to setup Tesseract: {}", e));
-        log("OCR features may not work correctly.");
-    }
-
     // Load configuration
     automation::init_config();
 
@@ -636,9 +630,9 @@ fn test_ocr() {
         Ok(readout) => {
             let scores = readout.scores;
             log("OCR succeeded!");
-            log(&format!("Stage 1: {:?} (total={:?}, bonus={:?})", scores[0], readout.totals[0], readout.bonuses[0]));
-            log(&format!("Stage 2: {:?} (total={:?}, bonus={:?})", scores[1], readout.totals[1], readout.bonuses[1]));
-            log(&format!("Stage 3: {:?} (total={:?}, bonus={:?})", scores[2], readout.totals[2], readout.bonuses[2]));
+            for s in 0..3 {
+                log(&format!("Stage {}: {:?} (total={:?}, {:?})", s + 1, scores[s], readout.totals[s], readout.flags[s]));
+            }
 
             // Calculate totals
             let total: u32 = scores.iter().flat_map(|s| s.iter()).sum();

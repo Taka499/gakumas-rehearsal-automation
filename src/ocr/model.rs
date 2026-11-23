@@ -243,7 +243,7 @@ pub fn stage_from_readings(row_text: &str, total_text: &str) -> ([u32; 3], Optio
     (scores, total, flag)
 }
 
-/// High-level model OCR: screenshot → per-stage readout (replaces the Tesseract
+/// High-level model OCR: screenshot → per-stage readout (replaced the Tesseract
 /// `ocr_screenshot`; same return type so callers are unchanged). `bonuses` are
 /// always `None` (plan D2).
 pub fn ocr_screenshot_model(
@@ -289,7 +289,6 @@ pub fn read_screenshot_model(
     let mut readout = StageReadout {
         scores: [[0; 3]; 3],
         totals: [None; 3],
-        bonuses: [None; 3],
         flags: [Recovery::Ok; 3],
     };
     let mut raw: [RawStage; 3] = Default::default();
@@ -506,7 +505,7 @@ mod tests {
         assert_eq!(stage_from_readings("", "195601").2, Recovery::Flagged);
     }
 
-    /// The overlap fixtures the Tesseract e2e test (`ocr_overlap_recovery_e2e`)
+    /// The overlap fixtures the former Tesseract e2e test (`ocr_overlap_recovery_e2e`, removed in M7)
     /// pins, read by the models. Tesseract needed the solver for five of six;
     /// the models read every one directly (`Ok`). Not `#[ignore]`d: no
     /// Tesseract involved, ~0.5 s.
@@ -527,12 +526,86 @@ mod tests {
         for (path, want) in stage2 {
             let r = ocr_screenshot_model(&load_png(path), &regions).unwrap();
             assert_eq!((r.scores[1], r.flags[1]), (want, Recovery::Ok), "{path}");
-            assert_eq!(r.bonuses, [None; 3]);
         }
         let r = ocr_screenshot_model(&load_png("tests/fixtures/model_parity/720x1280_001_20260621_153829.png"), &regions).unwrap();
         assert_eq!(r.scores, [[287405, 295752, 490577], [954919, 804199, 589858], [439154, 422280, 496620]]);
         assert_eq!(r.flags, [Recovery::Ok; 3]);
         assert_eq!(r.totals, [Some(1171849), Some(2539959), Some(1457378)]);
+    }
+
+    /// Field regressions first pinned on the Tesseract pipeline, now read by the
+    /// models: two 2026-07-04 captures Tesseract misread at its primary threshold
+    /// (one silently mis-repaired in the field), and six 2026-09-16 captures of
+    /// the game's shrink-to-fit layout for scores ≥ 1,000,000 (one with a
+    /// 3,048,901 total). Every listed stage must read exactly and `Ok`.
+    #[test]
+    fn model_reads_retry_and_shrink_to_fit_fixtures() {
+        crate::automation::config::init_config();
+        let cfg: AutomationConfig =
+            serde_json::from_str(&std::fs::read_to_string(repo().join("config.json")).unwrap()).unwrap();
+        let regions = cfg.ocr_regions();
+        let retry: [(&str, [u32; 3]); 2] = [
+            ("tests/fixtures/score_retry_samples/107_20260704_053916.png", [568601, 276981, 0]),
+            ("tests/fixtures/score_retry_samples/045_20260704_052733.png", [510531, 601171, 0]),
+        ];
+        for (path, want) in retry {
+            let r = ocr_screenshot_model(&load_png(path), &regions).unwrap();
+            assert_eq!((r.scores[0], r.flags[0]), (want, Recovery::Ok), "{path}");
+        }
+        let shrink: [(&str, [[u32; 3]; 3], [u32; 3]); 6] = [
+            ("tests/fixtures/shrink_to_fit_samples/gakumas_20260916_144043.png",
+             [[219787, 1035439, 492676], [256580, 254859, 153139], [358884, 220838, 176316]], [1954989, 715894, 827814]),
+            ("tests/fixtures/shrink_to_fit_samples/gakumas_20260916_144127.png",
+             [[1089490, 530135, 539739], [193657, 419680, 171961], [183226, 84080, 503427]], [2377262, 869234, 871418]),
+            ("tests/fixtures/shrink_to_fit_samples/gakumas_20260916_144145.png",
+             [[897530, 337814, 667944], [349914, 294748, 229898], [362351, 184553, 555915]], [2082794, 944542, 1214002]),
+            ("tests/fixtures/shrink_to_fit_samples/gakumas_20260916_144239.png",
+             [[1314262, 544578, 927209], [146368, 405667, 127780], [289038, 288985, 218925]], [3048901, 760948, 854755]),
+            ("tests/fixtures/shrink_to_fit_samples/gakumas_20260916_144259.png",
+             [[1254823, 516395, 123774], [328230, 223163, 551473], [268150, 360284, 194625]], [2145956, 1213160, 895115]),
+            ("tests/fixtures/shrink_to_fit_samples/gakumas_20260916_144402.png",
+             [[604627, 1059468, 602973], [507479, 352470, 309899], [247179, 176304, 183216]], [2478961, 1271343, 656134]),
+        ];
+        for (path, want_scores, want_totals) in shrink {
+            let r = ocr_screenshot_model(&load_png(path), &regions).unwrap();
+            assert_eq!(r.scores, want_scores, "{path}");
+            assert_eq!(r.totals, want_totals.map(Some), "{path}");
+            assert_eq!(r.flags, [Recovery::Ok; 3], "{path}");
+        }
+    }
+
+    /// Ad-hoc folder dump (used by `/debug-ocr`): set GAKUMAS_OCR_DIR to a folder
+    /// of result-screen PNGs; prints each stage's raw model readings, confidences,
+    /// reconciled scores, total and recovery for checking by eye. Never asserts.
+    #[test]
+    #[ignore = "ad-hoc dump; set GAKUMAS_OCR_DIR and run with --ignored --nocapture"]
+    fn ocr_folder_dump() {
+        let Ok(dir) = std::env::var("GAKUMAS_OCR_DIR") else {
+            println!("GAKUMAS_OCR_DIR not set; skipping");
+            return;
+        };
+        crate::automation::config::init_config();
+        let cfg: AutomationConfig =
+            serde_json::from_str(&std::fs::read_to_string(repo().join("config.json")).unwrap()).unwrap();
+        let regions = cfg.ocr_regions();
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read GAKUMAS_OCR_DIR")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let img = image::open(&path).unwrap_or_else(|e| panic!("open {}: {e}", path.display())).to_rgba8();
+            let (r, raw) = read_screenshot_model(&img, &regions).unwrap_or_else(|e| panic!("ocr {}: {e}", path.display()));
+            println!("{}", path.display());
+            for s in 0..3 {
+                println!(
+                    "  stage{} row {:?} (conf {:.2}) total {:?} (conf {:.2}) -> scores={:?} total={:?} flag={:?}",
+                    s + 1, raw[s].row_text, raw[s].row_conf, raw[s].total_text, raw[s].total_conf,
+                    r.scores[s], r.totals[s], r.flags[s]
+                );
+            }
+        }
     }
 
     /// M4 offline replay (docs/EXECPLAN_CUSTOM_OCR_MODEL.md § Plan of Work): read every

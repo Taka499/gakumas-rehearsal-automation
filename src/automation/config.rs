@@ -125,17 +125,14 @@ pub struct OcrRegions {
     pub score: [RelativeRect; 3],
     /// Isolated stage-total crop per stage (checksum source).
     pub total: [RelativeRect; 3],
-    /// Bonus-badge crop per stage (checksum cross-check).
-    pub bonus: [RelativeRect; 3],
 }
 
 impl AutomationConfig {
-    /// Bundle the three OCR region arrays for passing through the OCR pipeline.
+    /// Bundle the OCR region arrays for passing through the OCR pipeline.
     pub fn ocr_regions(&self) -> OcrRegions {
         OcrRegions {
             score: self.score_regions,
             total: self.total_regions,
-            bonus: self.bonus_regions,
         }
     }
 }
@@ -196,7 +193,8 @@ pub struct AutomationConfig {
     pub capture_delay_ms: u64,
     /// Test position for relative click hotkey
     pub test_click_position: ButtonConfig,
-    /// OCR brightness threshold (pixels with R, G, B all > threshold are kept)
+    /// Legacy (Tesseract engine, removed in docs/EXECPLAN_CUSTOM_OCR_MODEL.md M7): no longer read;
+    /// kept so existing config.json files load and round-trip unchanged. Was: OCR brightness threshold for the score row.
     #[serde(default = "default_ocr_threshold")]
     pub ocr_threshold: u8,
     /// Per-stage score regions for cropped OCR (3 stages)
@@ -210,9 +208,8 @@ pub struct AutomationConfig {
     /// reconstruction checksum input). One per stage.
     #[serde(default = "default_total_regions")]
     pub total_regions: [RelativeRect; 3],
-    /// Per-stage bonus-badge regions (light-blue "+NNN" crown badge, used only
-    /// as an optional cross-check). Spans all three character columns since the
-    /// badge sits under whichever column has the largest score.
+    /// Legacy (Tesseract engine, removed in docs/EXECPLAN_CUSTOM_OCR_MODEL.md M7): no longer read;
+    /// kept so existing config.json files load and round-trip unchanged. Was: per-stage bonus-badge regions.
     #[serde(default = "default_bonus_regions")]
     pub bonus_regions: [RelativeRect; 3],
     /// The nine idol-portrait slots on the rehearsal *start* page (the screen
@@ -226,15 +223,16 @@ pub struct AutomationConfig {
     /// for a resumed/extended run's start page to count as the same lineup.
     #[serde(default = "default_lineup_match_threshold")]
     pub lineup_match_threshold: f32,
-    /// Brightness threshold for binarizing the stage-total crop (white text).
+    /// Legacy (Tesseract engine, removed in docs/EXECPLAN_CUSTOM_OCR_MODEL.md M7): no longer read;
+    /// kept so existing config.json files load and round-trip unchanged. Was: stage-total binarization threshold.
     #[serde(default = "default_total_threshold")]
     pub total_threshold: u8,
-    /// Minimum blue channel for the bonus blue-selective mask. 190 (not 150)
-    /// because the dimmer blue in character portraits leaks digits at 150.
+    /// Legacy (Tesseract engine, removed in docs/EXECPLAN_CUSTOM_OCR_MODEL.md M7): no longer read;
+    /// kept so existing config.json files load and round-trip unchanged. Was: bonus blue-mask minimum.
     #[serde(default = "default_bonus_blue_min")]
     pub bonus_blue_min: u8,
-    /// Minimum (blue - red) margin for the bonus blue-selective mask; drops the
-    /// gold crown icon while keeping the light-blue digits.
+    /// Legacy (Tesseract engine, removed in docs/EXECPLAN_CUSTOM_OCR_MODEL.md M7): no longer read;
+    /// kept so existing config.json files load and round-trip unchanged. Was: bonus blue-mask margin.
     #[serde(default = "default_bonus_br_margin")]
     pub bonus_br_margin: u8,
     /// Number of consecutive histogram matches required to confirm detection (default 3)
