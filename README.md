@@ -6,7 +6,7 @@
 
 - **ホットキー**: `Ctrl+Shift+S` でスクリーンショットを撮影
 - **自動化**: `Ctrl+Shift+A` でリハーサル自動周回、`Ctrl+Shift+Q` で中止
-- **OCR内蔵**: Tesseract OCRが内蔵されており、初回起動時に自動展開
+- **OCR内蔵**: スコア読み取り用の専用モデルを実行ファイルに内蔵（追加のインストールや展開は不要）
 - **クライアント領域のみ**: タイトルバーやウィンドウ枠を除いたゲーム画面のみをキャプチャ
 - **システムトレイ**: トレイアイコンから右クリックで各種操作可能
 - **Windows Graphics Capture**: 高性能なキャプチャAPI使用（Windows 10 1803以降対応）
@@ -25,15 +25,17 @@
 
 ```
 gakumas-rehearsal-automation/
-├── gakumas-rehearsal-automation.exe  # 実行ファイル（Tesseract内蔵）
+├── gakumas-rehearsal-automation.exe  # 実行ファイル（OCRモデル内蔵）
 ├── config.json             # 設定ファイル
 ├── logs/                   # ログファイル
 ├── screenshots/            # スクリーンショット保存先
 ├── resources/
 │   └── template/
 │       └── rehearsal/      # リハーサル用リファレンス画像
-└── tesseract/              # 初回起動時に自動展開
+└── output/                 # 自動実行のセッション（結果CSV、スクリーンショット、グラフ）
 ```
+
+以前のバージョンから更新した場合、`tesseract/` フォルダはもう使われないため手動で削除して構いません。
 
 ## ビルド方法
 
@@ -68,7 +70,7 @@ Screenshot tool for capturing the client area of Gakuen iDOLM@STER (gakumas.exe)
 
 - **Hotkey**: Press `Ctrl+Shift+S` to take a screenshot
 - **Automation**: Press `Ctrl+Shift+A` to start rehearsal automation, `Ctrl+Shift+Q` to abort
-- **Built-in OCR**: Tesseract OCR is embedded and auto-extracts on first run
+- **Built-in OCR**: project-trained score-reading models are embedded in the executable (nothing to install or extract)
 - **Client area only**: Captures only the game screen, excluding title bar and window borders
 - **System tray**: Access various functions via right-click menu on tray icon
 - **Windows Graphics Capture**: Uses high-performance capture API (Windows 10 1803+)
@@ -87,15 +89,17 @@ The 設定 (Settings) tab at the top of the window edits the automation wait tim
 
 ```
 gakumas-rehearsal-automation/
-├── gakumas-rehearsal-automation.exe  # Executable (Tesseract embedded)
+├── gakumas-rehearsal-automation.exe  # Executable (OCR models embedded)
 ├── config.json             # Configuration file
 ├── logs/                   # Log files
 ├── screenshots/            # Screenshot output
 ├── resources/
 │   └── template/
 │       └── rehearsal/      # Rehearsal reference images
-└── tesseract/              # Auto-extracted on first run
+└── output/                 # Automation sessions (result CSVs, screenshots, charts)
 ```
+
+If you updated from an earlier version, the `tesseract/` folder is no longer used and may be deleted by hand.
 
 ## Build
 

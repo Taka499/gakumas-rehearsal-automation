@@ -52,7 +52,7 @@ This procedure publishes a public GitHub release, which is outward-facing and ha
        - <English bullets...>
 
        ## Install
-       Download `gakumas-rehearsal-automation-vX.Y.Z.zip`, extract, and run `gakumas-rehearsal-automation.exe` as administrator. Embedded Tesseract OCR extracts on first run.
+       Download `gakumas-rehearsal-automation-vX.Y.Z.zip`, extract, and run `gakumas-rehearsal-automation.exe` as administrator.
        EOF
 
    Keep the notes focused on what the user can now do, in a neutral voice (no personal links or signatures — the dist repo is the identity-separated channel).

@@ -1,6 +1,6 @@
 # Rehearsal score OCR model — training pipeline
 
-This folder trains the small neural network that reads rehearsal scores from result-screen screenshots, replacing Tesseract (design and decisions: `docs/EXECPLAN_CUSTOM_OCR_MODEL.md`). It is developer tooling: the app never runs Python. There are two models of the same architecture, one per crop kind: `scorerow.onnx` (score rows) and `stagetotal.onnx` (stage totals) — a single shared model failed because BatchNorm statistics blend the two kinds (plan decision D14). The app embeds both (shipped under `resources/model/`, tracked by Git LFS) and runs them in Rust.
+This folder trains the small neural network that reads rehearsal scores from result-screen screenshots (it replaced Tesseract in the app) (design and decisions: `docs/EXECPLAN_CUSTOM_OCR_MODEL.md`). It is developer tooling: the app never runs Python. There are two models of the same architecture, one per crop kind: `scorerow.onnx` (score rows) and `stagetotal.onnx` (stage totals) — a single shared model failed because BatchNorm statistics blend the two kinds (plan decision D14). The app embeds both (shipped under `resources/model/`, tracked by Git LFS) and runs them in Rust.
 
 ## What the model reads
 

@@ -108,5 +108,4 @@ Get-ChildItem $releaseDir -Recurse | ForEach-Object {
 }
 
 Write-Host ""
-Write-Host "Note: Tesseract will be extracted automatically on first run." -ForegroundColor Gray
-Write-Host "The embedded Tesseract adds ~30-40 MB to the executable size." -ForegroundColor Gray
+Write-Host "Note: the OCR models (resources/model/*.onnx, ~9 MB) are embedded in the executable." -ForegroundColor Gray

@@ -31,7 +31,8 @@ To see it working at the end: run an automation series against the game, then op
 - [x] (2026-11-21 12:00Z) M6 live series `20261121_055038`: 1000 rehearsals (3000 stages) read by the model with the Tesseract shadow on — 0 disagreements (no `ocr_shadow.csv` written), all 1000 rows `ok`.
 - [x] (2026-11-21 18:30Z) M6 second live series `20261121_123448` (800 rehearsals, 2400 stages, with the performance monitor on): 2 shadow disagreements, both the model right on screen (iter 516 stage 3: 366,572 — Tesseract `repaired` to 366,578; iter 610 stage 1: 596,122 — Tesseract `repaired` to 596,124; the model's rows satisfy the on-screen totals, Tesseract's do not); all 800 model rows `ok`. One stall at iteration 443 (15:01) was a game freeze — the Skip button never appeared and the 30 s wait timed out; resumed at 16:07 with no data lost. No compositor stall in 5 h 47 min (max `DwmFlush` 9.4 ms). **M6 accepted by the user (2026-11-21)**: across both series 1,800 rehearsals / 5,400 stages, 0 model silent-wrong.
 - [x] (2026-11-21 12:30Z) Developer-mode performance monitor (D22): `src/perf_monitor.rs` samples every 10 s into `logs/perf_monitor.csv` and logs `PERF:` warnings when the compositor stalls; 7 tests (mutation-checked) + ignored live sample.
-- [ ] M7: Tesseract removed (code, zip, tests, `/debug-ocr` command updated); CHANGELOG entry; docs updated.
+- [x] (2026-11-21 20:30Z) M7 code: removed `src/ocr/engine.rs`, `setup.rs`, `extract.rs`, the Tesseract pipeline and its thresholds from `src/ocr/mod.rs` (now only `StageReadout` without the unused `bonuses` field), `threshold_bright_pixels`/`blue_mask` from `preprocess.rs` (only `crop_region` remains), the developer-mode shadow (`src/automation/ocr_shadow.rs`, worker `shadow` parameter), `ensure_tesseract` from `main.rs`, `paths::get_tesseract_dir`, `OcrRegions.bonus`, `resources/tesseract.zip`, the `regex` crate, and the Tesseract-only scripts (`scripts/prepare-tesseract.ps1`, `debug_total_bonus.py`, `region_tuner.py`). The full Tesseract pipeline and those scripts are preserved on local branch `archive/tesseract` (at 434854d, the last commit where they were intact; user's choice instead of plain deletion). Legacy config fields (`ocr_threshold`, `total_threshold`, `bonus_regions`, `bonus_blue_min`, `bonus_br_margin`) are kept so existing `config.json` files load and round-trip, documented as unused. The Tesseract e2e tests became model tests: `model_reads_retry_and_shrink_to_fit_fixtures` (the 2 score-retry and 6 shrink-to-fit field screenshots, all exact and `Ok`, not ignored) and an `ocr_folder_dump` on the model; the full-session replay is `ocr_model_replay`. `/debug-ocr` and `scripts/debug_ocr_regions.py` now show score-row and total crops plus the exact model input (verified byte-identical to the parity fixture on all 6 crops of an overlap fixture; the region-to-pixel math reproduces Rust's `f32` arithmetic, per the Codex review D23). README, CLAUDE.md, the release command's install line and `package-release.ps1` updated. 185 Rust tests pass (Tesseract parser/threshold tests removed with their code); compiler warnings 28 → 17.
+- [ ] M7 acceptance: release build without `tesseract.zip` runs a live series that records correct scores, and a fresh folder gets no `tesseract/` (no code path creates it any more).
 - [x] (2026-11-21 19:00Z) Monitor fix: `dwm_frames` dropped (the compositor frame counter does not move on Windows 11) and `dwm_cpu_pct` read through the PDH counter `\Process(dwm)\% Processor Time` (the elevated app could not open `dwm.exe` for process times, so the column was always 0); a file written with an older header is set aside at launch.
 - [ ] M8: app memory growth during a series found and fixed (see Plan of Work).
 - [ ] Close-out (`/close-out`): ADRs (supersede `docs/adr/0005`; record the bonus narrowing against `docs/adr/0006`), CLAUDE.md snapshot.
@@ -191,6 +192,9 @@ To see it working at the end: run an automation series against the game, then op
   Rationale: the M6 series hit a desktop-wide redraw slowdown (Surprises & Discoveries) that could not be attributed after the fact; a cheap always-on record in developer mode lets the next occurrence be matched to its cause. Pure Win32 calls, no PowerShell or PDH, a few milliseconds per sample.
   Date/Author: 2026-11-21, user request; design agent.
 
+- Decision D23: Codex review of M7 (isolated copy, read-only) — verdict LGTM with three LOW findings, all accepted: `scripts/debug_ocr_regions.py` labelled the total regions "Stage 4–6" on the overlay (now "Stage N row/total"); it computed region pixels in double precision while Rust uses `f32`, so custom coordinates near a pixel boundary could crop differently (now reproduces the `f32` product and truncation); and the CHANGELOG draft's "exe ~30 MB smaller" was wrong against the last release — the v0.12.0 exe was 49.9 MB and the M7 exe is 51.1 MB, because the models and `tract-onnx` offset the removed zip; the draft now states the real saving, the ~73 MB `tesseract/` folder a fresh install no longer unpacks. Codex found no remaining runtime or build dependency on the removed code, no unintended behaviour change, and confirmed the ported tests keep the same fixtures and expected values.
+  Date/Author: 2026-11-24, agent (Codex findings evaluated and accepted).
+
 - Decision D12: The shipped model is the gated model, trained without the held-out sessions; it is not retrained on all data after passing the gate. The held-out list is fixed in a checked-in `ml/ocr_model/split.json`.
   Rationale: the gate then tests exactly the bytes that ship. Held-out sessions are ~1/7 of the data; the accuracy cost of leaving them out is negligible next to the value of an honest gate.
   Date/Author: 2026-11-18, agent (drafting).
@@ -282,6 +286,20 @@ M1 is accepted when `train.py` reports holdout exact-row agreement ≥ 99.8% for
 
 
 ## Artifacts and Notes
+
+CHANGELOG draft for the release that ships this plan (D10: the `tesseract/` folder is mentioned, not deleted automatically). Written into `CHANGELOG.md` during the release procedure, per its header:
+
+    スコアの読み取りを専用の読み取りモデルに切り替え、読み取りの精度と速度を改善しました
+
+    - リハーサル結果のスコア読み取りを、これまでの汎用OCR（Tesseract）から、このアプリ用に学習した専用モデルに切り替えました。100万を超えるスコアが重なって表示される場合も含めて、より正確に、より速く読み取れます
+    - 以前のバージョンで作成された `tesseract` フォルダは使われなくなりました。手動で削除して構いません
+    - 初回起動時に展開されていた約70MBの `tesseract` フォルダが不要になりました（実行ファイルの大きさはほぼ変わりません）
+
+    ### English
+    - Score OCR now uses two project-trained CRNNs (score row + stage total) embedded in the exe and run on the CPU with `tract-onnx`, replacing the bundled Tesseract CLI; readings still pass through the total-checksum reconciler. Offline replay over 6,182 held-out/human-checked rows: 0 flagged and 0 silently wrong (recorded Tesseract results: 186 flagged, 11 silently wrong); live: 1,800 rehearsals with a Tesseract shadow, 2 disagreements, both Tesseract's.
+    - `resources/tesseract.zip` and its first-run extraction are gone, so a fresh install no longer unpacks ~73 MB into `<exe>/tesseract/`; an existing folder is unused and may be deleted by hand. The exe stays about the same size (v0.12.0 49.9 MB → 51.1 MB: the removed 30 MB zip is offset by the two models and `tract-onnx`). Old `config.json` threshold/bonus fields are still accepted and ignored.
+    - Developer mode now opens the GUI (the legacy tray app needs `legacy_tray: true`), adds a 「ラベル修正を適用」 section on 設定, and records `logs/perf_monitor.csv`.
+
 
 Prototype scripts (scratch, not committed) proved the approach: a 1.17M-parameter network of six 3x3 conv+BatchNorm+ReLU blocks (pooling height 28→14→7→3 and width 720→360→180, then mean over height), two width-5 1D convolutions with a residual connection, and a 1x1 output convolution over 13 classes.
 
