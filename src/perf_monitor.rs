@@ -13,7 +13,9 @@
 //! open `dwm.exe` for its process times even when elevated); how long
 //! `DwmFlush` blocks (it returns at the compositor's next present, so a starved
 //! compositor shows up as a long flush); the three processes using the most CPU
-//! (among those the app can open); and whether automation is running.
+//! (among those the app can open); the app's three busiest threads by name
+//! (percent of one core; the GUI runs on `main`); and whether automation is
+//! running.
 //! When the flush stalls, a `PERF:` warning also goes to the active log (the
 //! session log during a run), at most once a minute.
 //!
@@ -26,7 +28,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, FILETIME, HANDLE, HLOCAL};
 use windows::core::w;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Performance::{
@@ -38,14 +40,16 @@ use windows::Win32::System::Performance::{
 /// process counter at 100 % of one processor.
 const PDH_FMT_NOCAP100: PDH_FMT = PDH_FMT(0x0000_8000);
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next, PROCESSENTRY32W,
+    TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    GetActiveProcessorCount, GetCurrentProcess, GetGuiResources, GetProcessHandleCount, GetProcessTimes,
-    GetSystemTimes, OpenProcess, ALL_PROCESSOR_GROUPS, GR_GDIOBJECTS, GR_USEROBJECTS,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetActiveProcessorCount, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetGuiResources,
+    GetProcessHandleCount, GetProcessTimes, GetSystemTimes, GetThreadDescription, GetThreadTimes, OpenProcess,
+    OpenThread, ALL_PROCESSOR_GROUPS, GR_GDIOBJECTS, GR_USEROBJECTS, PROCESS_QUERY_LIMITED_INFORMATION,
+    THREAD_QUERY_LIMITED_INFORMATION,
 };
 
 /// Sampling period.
@@ -63,7 +67,7 @@ const FLUSH_PROBES: usize = 5;
 /// The CSV header (one line per sample).
 pub const HEADER: &str = "timestamp,automation_running,iteration,sys_cpu_pct,mem_load_pct,avail_mb,commit_used_mb,commit_limit_mb,\
 app_cpu_pct,app_private_mb,app_ws_mb,app_handles,app_gdi,app_user,dwm_cpu_pct,\
-dwm_flush_ms_median,dwm_flush_ms_max,top1,top2,top3";
+dwm_flush_ms_median,dwm_flush_ms_max,top1,top2,top3,app_threads";
 
 /// One sample, already reduced to display units.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -87,6 +91,8 @@ pub struct Sample {
     pub flush_ms_max: f64,
     /// `name:pid:cpu%` of the busiest processes, most first.
     pub top: Vec<String>,
+    /// The app's busiest threads, `name:tid:pct` (percent of ONE core), joined by `|`.
+    pub app_threads: String,
 }
 
 /// CPU share of the whole machine: `busy` 100-ns units over `wall` 100-ns
@@ -123,15 +129,21 @@ pub fn top_n(mut usage: Vec<(String, u32, f64)>, n: usize) -> Vec<String> {
     usage.into_iter().take(n).map(|(name, pid, pct)| format!("{name}:{pid}:{pct:.1}")).collect()
 }
 
+/// The busiest threads as `name:tid:pct` joined by `|` (pct = percent of one core).
+pub fn format_threads(mut usage: Vec<(String, u32, f64)>, n: usize) -> String {
+    usage.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    usage.into_iter().take(n).map(|(name, tid, pct)| format!("{name}:{tid}:{pct:.1}")).collect::<Vec<_>>().join("|")
+}
+
 /// One CSV line (no newline). Process names contain no commas on Windows.
 pub fn format_line(s: &Sample) -> String {
     let top = |i: usize| s.top.get(i).cloned().unwrap_or_default();
     format!(
-        "{},{},{},{:.1},{},{},{},{},{:.1},{},{},{},{},{},{:.1},{:.1},{:.1},{},{},{}",
+        "{},{},{},{:.1},{},{},{},{},{:.1},{},{},{},{},{},{:.1},{:.1},{:.1},{},{},{},{}",
         s.timestamp, s.automation_running as u8, s.iteration, s.sys_cpu_pct, s.mem_load_pct, s.avail_mb,
         s.commit_used_mb, s.commit_limit_mb, s.app_cpu_pct, s.app_private_mb, s.app_ws_mb, s.app_handles,
         s.app_gdi, s.app_user, s.dwm_cpu_pct, s.flush_ms_median, s.flush_ms_max,
-        top(0), top(1), top(2),
+        top(0), top(1), top(2), s.app_threads,
     )
 }
 
@@ -210,6 +222,10 @@ pub struct Sampler {
     /// pid → (exe name, busy time) from the previous sample.
     last_procs: HashMap<u32, (String, u64)>,
     dwm_cpu: Option<DwmCpu>,
+    /// tid → (name, busy time) of this process's threads at the previous sample.
+    last_threads: HashMap<u32, (String, u64)>,
+    /// The thread that started the monitor (the GUI/main thread), labelled `main`.
+    main_tid: u32,
 }
 
 impl Sampler {
@@ -221,6 +237,8 @@ impl Sampler {
             last_app: 0,
             last_procs: HashMap::new(),
             dwm_cpu: DwmCpu::new(),
+            last_threads: HashMap::new(),
+            main_tid: 0,
         };
         let _ = s.sample(); // prime the deltas
         s
@@ -254,6 +272,42 @@ impl Sampler {
                 }
             }
             ok = unsafe { Process32NextW(snap, &mut entry) }.is_ok();
+        }
+        let _ = unsafe { CloseHandle(snap) };
+        out
+    }
+
+    /// Busy time and name of every thread of this process. Unnamed threads
+    /// are `main` (the monitor's starting thread) or `unnamed`.
+    fn thread_times(main_tid: u32) -> HashMap<u32, (String, u64)> {
+        let mut out = HashMap::new();
+        let me = unsafe { GetCurrentProcessId() };
+        let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
+            return out;
+        };
+        let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut ok = unsafe { Thread32First(snap, &mut entry) }.is_ok();
+        while ok {
+            if entry.th32OwnerProcessID == me {
+                let tid = entry.th32ThreadID;
+                if let Ok(h) = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) } {
+                    let (mut c, mut e, mut k, mut u) =
+                        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+                    if unsafe { GetThreadTimes(h, &mut c, &mut e, &mut k, &mut u) }.is_ok() {
+                        let mut name = String::new();
+                        if let Ok(p) = unsafe { GetThreadDescription(h) } {
+                            name = unsafe { p.to_string() }.unwrap_or_default();
+                            let _ = unsafe { LocalFree(HLOCAL(p.0 as *mut core::ffi::c_void)) };
+                        }
+                        if name.is_empty() {
+                            name = if tid == main_tid { "main".into() } else { "unnamed".into() };
+                        }
+                        out.insert(tid, (name, ft(k) + ft(u)));
+                    }
+                    let _ = unsafe { CloseHandle(h) };
+                }
+            }
+            ok = unsafe { Thread32Next(snap, &mut entry) }.is_ok();
         }
         let _ = unsafe { CloseHandle(snap) };
         out
@@ -312,6 +366,16 @@ impl Sampler {
 
         let (flush_ms_median, flush_ms_max) = median_max(&Self::flush_timings());
 
+        let threads = Self::thread_times(self.main_tid);
+        let thread_usage: Vec<(String, u32, f64)> = threads
+            .iter()
+            .filter_map(|(tid, (name, busy))| {
+                let (_, prev) = self.last_threads.get(tid)?;
+                Some((name.clone(), *tid, cpu_percent(busy.saturating_sub(*prev), wall, 1)))
+            })
+            .collect();
+        self.last_threads = threads;
+
         Sample {
             timestamp: chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
             automation_running: crate::automation::is_automation_running(),
@@ -331,6 +395,7 @@ impl Sampler {
             flush_ms_median,
             flush_ms_max,
             top: top_n(usage, 3),
+            app_threads: format_threads(thread_usage, 3),
         }
     }
 }
@@ -370,8 +435,10 @@ pub fn start(logs_dir: &Path) {
         INTERVAL.as_secs(),
         crate::paths::relative_display(&path)
     ));
+    let main_tid = unsafe { GetCurrentThreadId() };
     let spawned = std::thread::Builder::new().name("perf-monitor".into()).spawn(move || {
         let mut sampler = Sampler::new();
+        sampler.main_tid = main_tid;
         let mut last_warning: Option<Instant> = None;
         loop {
             std::thread::sleep(INTERVAL);
@@ -423,11 +490,18 @@ mod tests {
     }
 
     #[test]
+    fn threads_sorted_and_joined() {
+        let u = vec![("main".into(), 1, 20.0), ("automation".into(), 2, 85.25), ("ocr-worker".into(), 3, 0.5), ("x".into(), 4, 0.0)];
+        assert_eq!(format_threads(u, 3), "automation:2:85.2|main:1:20.0|ocr-worker:3:0.5");
+        assert_eq!(format_threads(vec![], 3), "");
+    }
+
+    #[test]
     fn line_matches_header_columns() {
         let s = Sample { timestamp: "t".into(), top: vec!["x:1:2.0".into()], ..Default::default() };
         let line = format_line(&s);
         assert_eq!(line.split(',').count(), HEADER.split(',').count());
-        assert!(line.ends_with(",x:1:2.0,,"));
+        assert!(line.ends_with(",x:1:2.0,,,"));
     }
 
     #[test]
@@ -463,5 +537,6 @@ mod tests {
         eprintln!("{HEADER}\n{}", format_line(&x));
         assert!(x.app_private_mb > 0 && x.commit_limit_mb > 0 && x.app_handles > 0);
         assert!(x.dwm_cpu_pct > 0.0, "DWM CPU should be readable through PDH");
+        assert!(!x.app_threads.is_empty(), "own threads should be listed");
     }
 }

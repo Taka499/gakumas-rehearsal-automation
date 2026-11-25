@@ -1533,9 +1533,10 @@ pub fn run_gui() -> eframe::Result<()> {
     // Start hotkey handler thread
     let hotkey_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let hotkey_running_clone = hotkey_running.clone();
-    let hotkey_thread = std::thread::spawn(move || {
+    let hotkey_thread = std::thread::Builder::new().name("hotkeys".into()).spawn(move || {
         run_hotkey_thread(hotkey_running_clone);
-    });
+    })
+    .expect("spawn hotkey thread");
 
     // Start at the size that matches the persisted live-plot preference, so the
     // window opens correctly sized instead of resizing on the first frame.
