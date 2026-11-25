@@ -7,7 +7,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use image::{ImageBuffer, Rgba};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use windows::core::Interface;
@@ -124,7 +124,30 @@ pub fn capture_gakumas_to_buffer(hwnd: HWND) -> Result<ImageBuffer<Rgba<u8>, Vec
 ///
 /// `verbose` gates all logging: brightness detection polls this several times a
 /// second via `capture_region`, so only the interactive screenshot hotkey logs.
+/// Number of captures and their total duration (µs) since the last
+/// [`take_capture_stats`] — read by the developer-mode performance monitor to
+/// tell whether captures themselves slow down inside a long-running app.
+static CAPTURE_COUNT: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns and resets `(captures, total microseconds)` since the previous call.
+pub fn take_capture_stats() -> (u64, u64) {
+    (CAPTURE_COUNT.swap(0, Ordering::Relaxed), CAPTURE_MICROS.swap(0, Ordering::Relaxed))
+}
+
 pub(crate) fn capture_and_crop(
+    hwnd: HWND,
+    crop: CropBox,
+    verbose: bool,
+) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
+    let started = std::time::Instant::now();
+    let result = capture_and_crop_inner(hwnd, crop, verbose);
+    CAPTURE_COUNT.fetch_add(1, Ordering::Relaxed);
+    CAPTURE_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    result
+}
+
+fn capture_and_crop_inner(
     hwnd: HWND,
     crop: CropBox,
     verbose: bool,
