@@ -14,8 +14,9 @@
 //! `DwmFlush` blocks (it returns at the compositor's next present, so a starved
 //! compositor shows up as a long flush); the three processes using the most CPU
 //! (among those the app can open); the app's three busiest threads by name
-//! (percent of one core; the GUI runs on `main`); how many window captures ran
-//! and their average duration; and whether automation is running.
+//! (percent of one core; the GUI runs on `main`); how many window captures ran,
+//! their average duration and its split by phase (setup, session, frame, copy,
+//! close); and whether automation is running.
 //! When the flush stalls, a `PERF:` warning also goes to the active log (the
 //! session log during a run), at most once a minute.
 //!
@@ -67,7 +68,7 @@ const FLUSH_PROBES: usize = 5;
 /// The CSV header (one line per sample).
 pub const HEADER: &str = "timestamp,automation_running,iteration,sys_cpu_pct,mem_load_pct,avail_mb,commit_used_mb,commit_limit_mb,\
 app_cpu_pct,app_private_mb,app_ws_mb,app_handles,app_gdi,app_user,dwm_cpu_pct,\
-dwm_flush_ms_median,dwm_flush_ms_max,top1,top2,top3,app_threads,captures,capture_ms_avg";
+dwm_flush_ms_median,dwm_flush_ms_max,top1,top2,top3,app_threads,captures,capture_ms_avg,cap_setup_ms,cap_session_ms,cap_frame_ms,cap_copy_ms,cap_close_ms";
 
 /// One sample, already reduced to display units.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -96,6 +97,8 @@ pub struct Sample {
     /// Window captures since the previous sample, and their mean duration (ms).
     pub captures: u64,
     pub capture_ms_avg: f64,
+    /// Mean milliseconds per capture for each phase: setup, session, frame, copy, close.
+    pub capture_phase_ms: [f64; 5],
 }
 
 /// CPU share of the whole machine: `busy` 100-ns units over `wall` 100-ns
@@ -142,11 +145,12 @@ pub fn format_threads(mut usage: Vec<(String, u32, f64)>, n: usize) -> String {
 pub fn format_line(s: &Sample) -> String {
     let top = |i: usize| s.top.get(i).cloned().unwrap_or_default();
     format!(
-        "{},{},{},{:.1},{},{},{},{},{:.1},{},{},{},{},{},{:.1},{:.1},{:.1},{},{},{},{},{},{:.1}",
+        "{},{},{},{:.1},{},{},{},{},{:.1},{},{},{},{},{},{:.1},{:.1},{:.1},{},{},{},{},{},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}",
         s.timestamp, s.automation_running as u8, s.iteration, s.sys_cpu_pct, s.mem_load_pct, s.avail_mb,
         s.commit_used_mb, s.commit_limit_mb, s.app_cpu_pct, s.app_private_mb, s.app_ws_mb, s.app_handles,
         s.app_gdi, s.app_user, s.dwm_cpu_pct, s.flush_ms_median, s.flush_ms_max,
         top(0), top(1), top(2), s.app_threads, s.captures, s.capture_ms_avg,
+        s.capture_phase_ms[0], s.capture_phase_ms[1], s.capture_phase_ms[2], s.capture_phase_ms[3], s.capture_phase_ms[4],
     )
 }
 
@@ -378,8 +382,11 @@ impl Sampler {
             })
             .collect();
         self.last_threads = threads;
-        let (captures, capture_us) = crate::capture::screenshot::take_capture_stats();
-        let capture_ms_avg = if captures == 0 { 0.0 } else { capture_us as f64 / captures as f64 / 1000.0 };
+        let cap = crate::capture::screenshot::take_capture_stats();
+        let per_capture_ms = |micros: u64| if cap.count == 0 { 0.0 } else { micros as f64 / cap.count as f64 / 1000.0 };
+        let captures = cap.count;
+        let capture_ms_avg = per_capture_ms(cap.total_micros);
+        let capture_phase_ms = cap.phase_micros.map(per_capture_ms);
 
         Sample {
             timestamp: chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
@@ -403,6 +410,7 @@ impl Sampler {
             app_threads: format_threads(thread_usage, 3),
             captures,
             capture_ms_avg,
+            capture_phase_ms,
         }
     }
 }
@@ -508,7 +516,7 @@ mod tests {
         let s = Sample { timestamp: "t".into(), top: vec!["x:1:2.0".into()], ..Default::default() };
         let line = format_line(&s);
         assert_eq!(line.split(',').count(), HEADER.split(',').count());
-        assert!(line.ends_with(",x:1:2.0,,,,0,0.0"));
+        assert!(line.ends_with(",x:1:2.0,,,,0,0.0,0.0,0.0,0.0,0.0,0.0"));
     }
 
     #[test]

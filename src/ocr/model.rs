@@ -256,7 +256,7 @@ pub fn ocr_screenshot_model(
         let what = match readout.flags[s] {
             Recovery::Ok => "ok".to_string(),
             Recovery::Repaired => format!("REPAIRED from {:?}", r.row_text),
-            Recovery::Flagged => format!("FLAGGED, read {:?}", r.row_text),
+            Recovery::Flagged => format!("FLAGGED, read {:?}, total read {:?}", r.row_text, r.total_text),
         };
         crate::log(&format!(
             "OCR stage {}: scores={:?} total={:?} ({what}) [model conf row {:.2} total {:.2}]",

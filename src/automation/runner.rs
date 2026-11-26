@@ -351,7 +351,7 @@ fn start_automation_inner(
     let hwnd_raw = hwnd.0 as usize;
 
     // Spawn automation thread (named so the developer perf monitor can attribute CPU)
-    std::thread::Builder::new().name("automation".into()).spawn(move || {
+    thread::Builder::new().name("automation".into()).spawn(move || {
         // Reconstruct HWND from raw pointer value
         let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void);
         run_automation_loop(
@@ -381,7 +381,7 @@ fn run_automation_loop(
     // Spawn OCR worker thread
     let regions = config.ocr_regions();
     let csv_path_clone = csv_path.clone();
-    let ocr_handle = std::thread::Builder::new().name("ocr-worker".into()).spawn(move || {
+    let ocr_handle = thread::Builder::new().name("ocr-worker".into()).spawn(move || {
         run_ocr_worker(receiver, csv_path_clone, regions);
     })
     .expect("spawn OCR worker thread");
