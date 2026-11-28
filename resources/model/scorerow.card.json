@@ -1,0 +1,47 @@
+{
+ "kind": "row",
+ "created_utc": "2026-11-19T12:54:56+00:00",
+ "git_commit": "5a3637ef3df9650e3a076dc76b8a8df658bb861c",
+ "split_hash": "0531a38b7e9e214b",
+ "split_hash_check": "0531a38b7e9e214b",
+ "overrides": 97,
+ "epochs": 3,
+ "lr": 0.001,
+ "bs": 128,
+ "seed": 0,
+ "warmup_steps": 300,
+ "sessions": 89,
+ "results": {
+  "hold": {
+   "acc": 1.0,
+   "n": 17988,
+   "by_tag": {
+    "ok": "17004/17004",
+    "override": "11/11",
+    "repaired": "973/973"
+   },
+   "wrong": 0
+  },
+  "gold": {
+   "acc": 0.997732,
+   "n": 441,
+   "by_tag": {
+    "manual": "294/295",
+    "override": "4/4",
+    "verified": "142/142"
+   },
+   "wrong": 1
+  },
+  "train": {
+   "acc": 0.999937,
+   "n": 110496,
+   "by_tag": {
+    "ok": "100241/100242",
+    "override": "82/82",
+    "repaired": "10166/10172"
+   },
+   "wrong": 7
+  }
+ },
+ "onnx_max_abs_diff": 2.09808349609375e-05
+}

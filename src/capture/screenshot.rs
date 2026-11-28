@@ -114,13 +114,108 @@ pub fn capture_gakumas_to_buffer(hwnd: HWND) -> Result<ImageBuffer<Rgba<u8>, Vec
     )
 }
 
-/// Runs the full Windows Graphics Capture pipeline for `hwnd` and returns the
+/// Capture phases timed for the developer-mode performance monitor
+/// ([`take_capture_stats`]): reusable-object setup (non-zero only when the
+/// device/item cache is rebuilt), frame pool + session start, waiting for the
+/// first frame (including a timed-out wait), copy/map/crop/unmap, and close.
+const PHASES: usize = 5;
+
+/// How long a capture waits for its session's first frame.
+const FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Captures and timing since the previous [`take_capture_stats`] call.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CaptureStats {
+    pub count: u64,
+    pub total_micros: u64,
+    /// Total microseconds per phase: setup, session, frame, copy, close.
+    pub phase_micros: [u64; PHASES],
+}
+
+/// Statistics accumulated since the last [`take_capture_stats`]. One mutex for
+/// the whole record, so a capture's count, total and phases are published and
+/// taken together (separate atomics let a sample split one capture's numbers).
+static STATS: std::sync::Mutex<CaptureStats> =
+    std::sync::Mutex::new(CaptureStats { count: 0, total_micros: 0, phase_micros: [0; PHASES] });
+
+/// Returns and resets the capture statistics (developer-mode performance monitor).
+pub fn take_capture_stats() -> CaptureStats {
+    std::mem::take(&mut *STATS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
+/// Phase times of one capture request, accumulated locally and published with
+/// its count when the request ends, so a sample never mixes half a capture.
+#[derive(Default)]
+struct PhaseTimes([u64; PHASES]);
+
+impl PhaseTimes {
+    fn add(&mut self, i: usize, since: std::time::Instant) {
+        self.0[i] += since.elapsed().as_micros() as u64;
+    }
+}
+
+/// The session produced no frame within [`FRAME_TIMEOUT`] (e.g. the window is
+/// minimized). Fresh capture objects cannot fix this, so it is not retried.
+#[derive(Debug)]
+struct FrameTimeout;
+
+impl std::fmt::Display for FrameTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Timeout waiting for frame")
+    }
+}
+
+impl std::error::Error for FrameTimeout {}
+
+/// The objects a capture needs that do not change between captures of the same
+/// window: the D3D11 device and immediate context, its WinRT wrapper, and the
+/// capture item for the window. Creating the device alone cost ~130 ms of a
+/// ~190 ms capture, and doing it on every capture (about two per second during
+/// a series) made captures slow down steadily inside the app
+/// (docs/EXECPLAN_CUSTOM_OCR_MODEL.md M8), so they are created once and reused.
+struct CaptureResources {
+    hwnd: isize,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    d3d_device: windows::Graphics::DirectX::Direct3D11::IDirect3DDevice,
+    item: GraphicsCaptureItem,
+    /// Frame-pool size for the next capture. Starts at the item's size and
+    /// follows the frames' content size, so a window resize is picked up
+    /// (`GraphicsCaptureItem::Size` keeps reporting the size at creation).
+    pool_size: windows::Graphics::SizeInt32,
+}
+
+// SAFETY: `CaptureResources` is only ever reached through the `RESOURCES`
+// mutex, so no two threads use it at once. The D3D11 device is created without
+// D3D11_CREATE_DEVICE_SINGLETHREADED, so it is free-threaded; the immediate
+// context is not thread-safe but is only used while the mutex is held.
+// `GraphicsCaptureItem` is documented as agile. The `IDirect3DDevice` wrapper
+// from `CreateDirect3D11DeviceFromDXGIDevice` is not documented as agile, but
+// every thread that captures is in the process's multithreaded apartment:
+// `main` calls `RoInitialize(RO_INIT_MULTITHREADED)` before the GUI or tray
+// starts, and the automation and hotkey threads initialize no apartment, so
+// they are in the implicit MTA. Moving these objects between MTA threads is
+// allowed. If a capture is ever made from an STA thread, revisit this.
+// windows-rs marks the context `!Send` conservatively.
+unsafe impl Send for CaptureResources {}
+
+/// The cached capture objects. The mutex also serializes captures, which the
+/// shared immediate context requires (captures can come from the automation
+/// thread, the screenshot hotkey and the calibration tools). A capture holds it
+/// for at most about one frame timeout (5 s) when the window produces no frames.
+static RESOURCES: std::sync::Mutex<Option<CaptureResources>> = std::sync::Mutex::new(None);
+
+/// Runs the Windows Graphics Capture pipeline for `hwnd` and returns the
 /// sub-image described by `crop`.
 ///
-/// The pipeline: create D3D11 device → create capture item → frame pool →
-/// capture session (cursor disabled) → wait for a frame (5s timeout) → copy to
-/// a CPU-readable staging texture → map → per-pixel BGRA→RGBA crop copy →
-/// unmap → close.
+/// The pipeline: (reuse or create) D3D11 device + capture item → new frame pool
+/// → new capture session (cursor disabled) → wait for its first frame (5 s
+/// timeout) → copy to a CPU-readable staging texture → map → per-pixel
+/// BGRA→RGBA crop copy → unmap → close the frame, session and pool. Every
+/// capture still starts its own session, so the frame it returns is current.
+/// On a failure other than a frame timeout the cached objects are dropped and
+/// the capture is retried once with fresh ones (device loss, a stale item); a
+/// failed request always leaves the cache empty, so the next request rebuilds.
 ///
 /// `verbose` gates all logging: brightness detection polls this several times a
 /// second via `capture_region`, so only the interactive screenshot hotkey logs.
@@ -129,87 +224,169 @@ pub(crate) fn capture_and_crop(
     crop: CropBox,
     verbose: bool,
 ) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
+    let started = std::time::Instant::now();
+    let mut phases = PhaseTimes::default();
+    let mut slot = RESOURCES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut result = capture_with(&mut slot, hwnd, &crop, verbose, &mut phases);
+    if let Err(first) = &result {
+        *slot = None;
+        if first.downcast_ref::<FrameTimeout>().is_none() {
+            crate::log(&format!("Capture failed ({first:#}); retrying with fresh capture objects"));
+            result = capture_with(&mut slot, hwnd, &crop, verbose, &mut phases);
+            if result.is_err() {
+                *slot = None;
+            }
+        }
+    }
+    drop(slot);
+    {
+        let mut stats = STATS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        stats.count += 1;
+        stats.total_micros += started.elapsed().as_micros() as u64;
+        for (total, value) in stats.phase_micros.iter_mut().zip(phases.0) {
+            *total += value;
+        }
+    }
+    result
+}
+
+/// One capture with the cached objects in `slot`, creating them first when the
+/// slot is empty or holds another window's item.
+fn capture_with(
+    slot: &mut Option<CaptureResources>,
+    hwnd: HWND,
+    crop: &CropBox,
+    verbose: bool,
+    phases: &mut PhaseTimes,
+) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
+    let setup = std::time::Instant::now();
+    if slot.as_ref().map_or(true, |r| r.hwnd != hwnd.0 as isize) {
+        if verbose {
+            crate::log("Creating D3D11 device and capture item...");
+        }
+        let (device, context) = create_d3d11_device()?;
+        let d3d_device = create_direct3d_device(&device)?;
+        let item = create_capture_item(hwnd, verbose)?;
+        let pool_size = item.Size()?;
+        *slot = Some(CaptureResources { hwnd: hwnd.0 as isize, device, context, d3d_device, item, pool_size });
+    }
+    phases.add(0, setup);
+    let res = slot.as_mut().expect("capture resources were just created");
+    let (img, content_size) = capture_frame(res, crop, verbose, phases)?;
+    if content_size == res.pool_size {
+        return Ok(img);
+    }
+    // The window changed size since the pool size was learned: capture again
+    // with a pool that fits, so the frame is neither clipped nor padded.
+    if verbose {
+        crate::log(&format!(
+            "Capture size changed to {}x{}; re-capturing",
+            content_size.Width, content_size.Height
+        ));
+    }
+    res.pool_size = content_size;
+    let (img, again) = capture_frame(res, crop, verbose, phases)?;
+    if again != res.pool_size {
+        // Still resizing: the frame may be clipped or hold undefined pixels.
+        res.pool_size = again;
+        return Err(anyhow!("window size kept changing during capture ({}x{})", again.Width, again.Height));
+    }
+    Ok(img)
+}
+
+/// Opens a frame pool and session on `res`, takes the first frame, crops it,
+/// and returns the image with the frame's content size. The pool (and the
+/// session and event registration, once they exist) are closed on every path.
+fn capture_frame(
+    res: &CaptureResources,
+    crop: &CropBox,
+    verbose: bool,
+    phases: &mut PhaseTimes,
+) -> Result<(ImageBuffer<Rgba<u8>, Vec<u8>>, windows::Graphics::SizeInt32)> {
     let log_v = |msg: &str| {
         if verbose {
             crate::log(msg);
         }
     };
-
-    // Create D3D11 device
-    log_v("Creating D3D11 device...");
-    let (device, context) = create_d3d11_device()?;
-    log_v("D3D11 device created");
-
-    // Create capture item from window
-    log_v("Creating capture item...");
-    let item = create_capture_item(hwnd, verbose)?;
-    log_v("Capture item created");
-    let size = item.Size()?;
     if verbose {
-        crate::log(&format!("Capture size: {}x{}", size.Width, size.Height));
+        crate::log(&format!("Capture size: {}x{}", res.pool_size.Width, res.pool_size.Height));
     }
 
-    // Create frame pool
-    log_v("Creating Direct3D device wrapper...");
-    let d3d_device = create_direct3d_device(&device)?;
-    log_v("Creating frame pool...");
+    let session_start = std::time::Instant::now();
     let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &d3d_device,
+        &res.d3d_device,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
         1,
-        size,
+        res.pool_size,
     )?;
-
-    // Create capture session
-    log_v("Creating capture session...");
-    let session = frame_pool.CreateCaptureSession(&item)?;
-    log_v("Capture session created");
-
-    // Disable cursor capture to exclude cursor from screenshots
-    session.SetIsCursorCaptureEnabled(false)?;
-
-    // Set up frame arrival handling
+    let mut session = None;
+    let mut token = None;
     let frame_arrived = Arc::new(AtomicBool::new(false));
-    let frame_arrived_clone = frame_arrived.clone();
 
-    frame_pool.FrameArrived(&TypedEventHandler::new(
-        move |_pool: &Option<Direct3D11CaptureFramePool>, _| {
-            frame_arrived_clone.store(true, Ordering::SeqCst);
-            Ok(())
-        },
-    ))?;
+    let result = (|| {
+        // Stored at once so the cleanup below closes it on every later failure.
+        let s = &*session.insert(frame_pool.CreateCaptureSession(&res.item)?);
+        // Disable cursor capture to exclude cursor from screenshots
+        s.SetIsCursorCaptureEnabled(false)?;
+        let arrived = frame_arrived.clone();
+        token = Some(frame_pool.FrameArrived(&TypedEventHandler::new(
+            move |_pool: &Option<Direct3D11CaptureFramePool>, _| {
+                arrived.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        ))?);
+        s.StartCapture()?;
+        phases.add(1, session_start);
+        log_v("Capture started, waiting for frame...");
 
-    // Start capture
-    log_v("Starting capture session...");
-    session.StartCapture()?;
-    log_v("Capture started, waiting for frame...");
-
-    // Wait for frame
-    let start = std::time::Instant::now();
-    while !frame_arrived.load(Ordering::SeqCst) {
-        if start.elapsed().as_secs() > 5 {
-            return Err(anyhow!("Timeout waiting for frame"));
+        let frame_start = std::time::Instant::now();
+        while !frame_arrived.load(Ordering::SeqCst) {
+            if frame_start.elapsed() >= FRAME_TIMEOUT {
+                phases.add(2, frame_start);
+                return Err(anyhow::Error::new(FrameTimeout));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        let frame = frame_pool.TryGetNextFrame()?;
+        phases.add(2, frame_start);
+        log_v("Got frame");
+
+        let copy_start = std::time::Instant::now();
+        let content = frame.ContentSize().map_err(anyhow::Error::from);
+        let img = content.as_ref().ok().map(|_| copy_and_crop(res, &frame, crop, verbose));
+        let _ = frame.Close();
+        phases.add(3, copy_start);
+        let content = content?;
+        Ok((img.expect("copied when the content size was read")?, content))
+    })();
+
+    let close_start = std::time::Instant::now();
+    if let Some(t) = token {
+        let _ = frame_pool.RemoveFrameArrived(t);
     }
-    log_v("Frame arrived");
+    if let Some(s) = &session {
+        let _ = s.Close();
+    }
+    let _ = frame_pool.Close();
+    phases.add(4, close_start);
+    result
+}
 
-    // Get the frame
-    log_v("Getting frame...");
-    let frame = frame_pool.TryGetNextFrame()?;
-    log_v("Got frame");
+/// Copies the frame to a CPU-readable staging texture and extracts `crop` as RGBA.
+fn copy_and_crop(
+    res: &CaptureResources,
+    frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
+    crop: &CropBox,
+    verbose: bool,
+) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
     let surface = frame.Surface()?;
-
-    // Get the D3D11 texture from the surface
     let access: windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess =
         surface.cast()?;
     let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
 
-    // Get texture description
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut desc) };
 
-    // Create staging texture for CPU read
     let staging_desc = D3D11_TEXTURE2D_DESC {
         Width: desc.Width,
         Height: desc.Height,
@@ -222,31 +399,18 @@ pub(crate) fn capture_and_crop(
         CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
         MiscFlags: Default::default(),
     };
-
     let staging_texture = unsafe {
         let mut staging: Option<ID3D11Texture2D> = None;
-        device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
+        res.device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
         staging.ok_or_else(|| anyhow!("Failed to create staging texture"))?
     };
-
-    // Copy to staging texture
+    let staging_resource = staging_texture.cast::<ID3D11Resource>()?;
     unsafe {
-        context.CopyResource(
-            &staging_texture.cast::<ID3D11Resource>()?,
-            &texture.cast::<ID3D11Resource>()?,
-        );
+        res.context.CopyResource(&staging_resource, &texture.cast::<ID3D11Resource>()?);
     }
-
-    // Map the staging texture
     let mapped = unsafe {
         let mut mapped = Default::default();
-        context.Map(
-            &staging_texture.cast::<ID3D11Resource>()?,
-            0,
-            D3D11_MAP_READ,
-            0,
-            Some(&mut mapped),
-        )?;
+        res.context.Map(&staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
         mapped
     };
 
@@ -259,15 +423,10 @@ pub(crate) fn capture_and_crop(
 
     // Create image from mapped data (cropped to the requested box)
     let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(crop.width, crop.height);
-
     let src_data = unsafe {
-        std::slice::from_raw_parts(
-            mapped.pData as *const u8,
-            (mapped.RowPitch * desc.Height) as usize,
-        )
+        std::slice::from_raw_parts(mapped.pData as *const u8, (mapped.RowPitch * desc.Height) as usize)
     };
     let row_pitch = mapped.RowPitch as usize;
-
     for y in 0..crop.height {
         let src_y = (crop.y + y) as usize;
         if src_y >= desc.Height as usize {
@@ -280,23 +439,17 @@ pub(crate) fn capture_and_crop(
             }
             let offset = src_y * row_pitch + src_x * 4;
             // BGRA -> RGBA
-            let b = src_data[offset];
-            let g = src_data[offset + 1];
-            let r = src_data[offset + 2];
-            let a = src_data[offset + 3];
-            img.put_pixel(x, y, Rgba([r, g, b, a]));
+            img.put_pixel(
+                x,
+                y,
+                Rgba([src_data[offset + 2], src_data[offset + 1], src_data[offset], src_data[offset + 3]]),
+            );
         }
     }
 
-    // Unmap
     unsafe {
-        context.Unmap(&staging_texture.cast::<ID3D11Resource>()?, 0);
+        res.context.Unmap(&staging_resource, 0);
     }
-
-    // Stop capture
-    session.Close()?;
-    frame_pool.Close()?;
-
     Ok(img)
 }
 

@@ -16,7 +16,12 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
@@ -31,12 +36,13 @@ anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-# OCR dependencies (Phase 2)
+# HTTP, paths, update archives, temp files
 reqwest = { version = "0.12", features = ["blocking"] }
 dirs = "5.0"
-regex = "1.10"
 zip = "2.2"
 tempfile = "3.14"
+# Project-trained OCR models, run on the CPU in pure Rust (docs/EXECPLAN_CUSTOM_OCR_MODEL.md D4).
+tract-onnx = "0.23"
 
 # Statistics & Charts (Phase 4)
 plotters = "0.3"

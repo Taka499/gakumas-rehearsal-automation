@@ -79,7 +79,11 @@ fn copy_guide_images() {
     }
 }
 
-/// Copies config.json to the target directory.
+/// Copies config.json to the target directory, but only when the target has
+/// none yet: the copy there is the developer's live config (developer_mode,
+/// values saved from the 設定 tab), and overwriting it on every build-script
+/// rerun silently discarded those settings. Delete target/<profile>/config.json
+/// to pick up repository changes to config.json.
 fn copy_config() {
     let out_dir = env::var("OUT_DIR").unwrap();
     let out_path = Path::new(&out_dir);
@@ -92,7 +96,9 @@ fn copy_config() {
     let config_dst = target_dir.join("config.json");
 
     if config_src.exists() {
-        let _ = fs::copy(config_src, &config_dst);
+        if !config_dst.exists() {
+            let _ = fs::copy(config_src, &config_dst);
+        }
         println!("cargo:rerun-if-changed=config.json");
     }
 }

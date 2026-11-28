@@ -1,0 +1,5 @@
+# Extracted crops, runs, renders — derived from session folders, never committed.
+data/
+
+# NVIDIA driver diagnostics written into the working directory during GPU runs.
+NVIDIA Corporation/

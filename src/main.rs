@@ -17,6 +17,7 @@ mod feedback;
 mod gui;
 mod ocr;
 mod paths;
+mod perf_monitor;
 mod update;
 
 use anyhow::{anyhow, Result};
@@ -170,22 +171,23 @@ fn main() -> Result<()> {
     // Remove leftovers from a previous self-update (<exe>.old, resources.old).
     update::install::cleanup_old_files();
 
-    // Ensure Tesseract is available (extracts from embedded zip if needed)
-    if let Err(e) = ocr::ensure_tesseract() {
-        log(&format!("Warning: Failed to setup Tesseract: {}", e));
-        log("OCR features may not work correctly.");
-    }
-
     // Load configuration
     automation::init_config();
 
-    // Check if developer mode is enabled. Read the flag and drop the guard at
-    // once: binding `get_config()` here would hold the read lock across the
-    // whole GUI event loop and deadlock the 設定 tab's first save.
+    // Check which startup path is selected (docs/adr/0003). Read the flag and
+    // drop the guard at once: binding `get_config()` here would hold the read
+    // lock across the whole GUI event loop and deadlock the 設定 tab's first save.
+    // Developer mode: sample system/app health into logs/perf_monitor.csv
+    // (docs/EXECPLAN_CUSTOM_OCR_MODEL.md D22). Read the flag and drop the guard.
     let developer_mode = automation::get_config().developer_mode;
     if developer_mode {
-        // Run as system tray application (developer mode)
-        log("Developer mode enabled - running tray application");
+        perf_monitor::start(&paths::get_logs_dir());
+    }
+
+    let legacy_tray = automation::get_config().legacy_tray;
+    if legacy_tray {
+        // Run as the legacy system tray application (calibration and test tools)
+        log("legacy_tray enabled - running tray application");
         run_tray_app()
     } else {
         // Run GUI application (normal mode)
@@ -619,34 +621,24 @@ fn test_ocr() {
         }
     };
 
-    // Run OCR pipeline
+    // Run OCR pipeline (the model engine, as live automation uses)
     log("Running OCR...");
-    let config = automation::get_config();
-    let threshold = config.ocr_threshold;
+    // Clone the regions and let the config read guard drop at once.
+    let regions = automation::get_config().ocr_regions();
 
-    match ocr::ocr_screenshot(&img, &config.ocr_regions()) {
+    match ocr::model::ocr_screenshot_model(&img, &regions) {
         Ok(readout) => {
             let scores = readout.scores;
             log("OCR succeeded!");
-            log(&format!("Stage 1: {:?} (total={:?}, bonus={:?})", scores[0], readout.totals[0], readout.bonuses[0]));
-            log(&format!("Stage 2: {:?} (total={:?}, bonus={:?})", scores[1], readout.totals[1], readout.bonuses[1]));
-            log(&format!("Stage 3: {:?} (total={:?}, bonus={:?})", scores[2], readout.totals[2], readout.bonuses[2]));
+            for s in 0..3 {
+                log(&format!("Stage {}: {:?} (total={:?}, {:?})", s + 1, scores[s], readout.totals[s], readout.flags[s]));
+            }
 
             // Calculate totals
             let total: u32 = scores.iter().flat_map(|s| s.iter()).sum();
             log(&format!("Total: {}", total));
         }
-        Err(e) => {
-            log(&format!("OCR failed: {}", e));
-
-            // Try to save preprocessed image for debugging
-            let preprocessed = ocr::threshold_bright_pixels(&img, threshold);
-            if let Err(save_err) = preprocessed.save("debug_preprocessed.png") {
-                log(&format!("Could not save debug image: {}", save_err));
-            } else {
-                log("Saved debug_preprocessed.png for inspection");
-            }
-        }
+        Err(e) => log(&format!("OCR failed: {}", e)),
     }
 }
 

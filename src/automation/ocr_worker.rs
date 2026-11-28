@@ -2,6 +2,9 @@
 //!
 //! Runs in a separate thread, receiving screenshot paths from the work queue
 //! and processing them with OCR. Results are written to a CSV file.
+//!
+//! The OCR engine is the project-trained model pair (`ocr::model`,
+//! docs/EXECPLAN_CUSTOM_OCR_MODEL.md).
 
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
@@ -9,7 +12,8 @@ use std::sync::mpsc::Receiver;
 use crate::automation::config::OcrRegions;
 use crate::automation::csv_writer::{append_to_csv, append_to_raw_csv};
 use crate::automation::queue::OcrWorkItem;
-use crate::ocr::{ocr_screenshot, Recovery};
+use crate::ocr::model::ocr_screenshot_model;
+use crate::ocr::Recovery;
 
 /// Worst recovery outcome across the three stages (Flagged > Repaired > Ok).
 fn worst_recovery(flags: &[Recovery; 3]) -> Recovery {
@@ -34,7 +38,7 @@ pub fn run_ocr_worker(
     csv_path: PathBuf,
     regions: OcrRegions,
 ) {
-    crate::log("OCR worker started");
+    crate::log("OCR worker started (model engine)");
 
     loop {
         match receiver.recv() {
@@ -59,7 +63,7 @@ pub fn run_ocr_worker(
                 };
 
                 // Run OCR
-                let readout = match ocr_screenshot(&img, &regions) {
+                let readout = match ocr_screenshot_model(&img, &regions) {
                     Ok(readout) => readout,
                     Err(e) => {
                         crate::log(&format!(
@@ -125,6 +129,7 @@ pub fn run_ocr_worker(
                         work_item.iteration, e
                     ));
                 }
+
             }
             Err(_) => {
                 // Channel closed, sender was dropped
@@ -163,7 +168,6 @@ mod tests {
         let regions = OcrRegions {
             score: score_regions,
             total: score_regions,
-            bonus: score_regions,
         };
 
         // Spawn worker
@@ -177,5 +181,41 @@ mod tests {
 
         // Worker should exit
         handle.join().expect("Worker thread panicked");
+    }
+
+    /// The worker records the MODEL engine's reading (M6): a real capture goes
+    /// through the queue and lands in both CSVs as the model's values with its
+    /// recovery. The fixture is an overlap screenshot the former Tesseract
+    /// engine could only read via the repair solver (`repaired`), while the
+    /// model reads it cleanly (`ok`).
+    #[test]
+    fn worker_records_model_reading() {
+        crate::automation::config::init_config();
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let cfg: crate::automation::config::AutomationConfig =
+            serde_json::from_str(&std::fs::read_to_string(repo.join("config.json")).unwrap()).unwrap();
+        let dir = tempdir().unwrap();
+        let csv_path = dir.path().join("results.csv");
+        init_csv(&csv_path).unwrap();
+        let (sender, receiver) = create_work_queue();
+        let csv_clone = csv_path.clone();
+        let regions = cfg.ocr_regions();
+        let handle = thread::spawn(move || run_ocr_worker(receiver, csv_clone, regions));
+        sender
+            .send(OcrWorkItem {
+                screenshot_path: repo.join("tests/fixtures/overlap_samples/iter009_two_collisions.png"),
+                iteration: 1,
+                captured_at: chrono::Local::now(),
+            })
+            .unwrap();
+        drop(sender);
+        handle.join().expect("Worker thread panicked");
+        let rows = crate::automation::results_edit::load_review_rows(dir.path()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].scores[1], [1314245, 1206537, 1103897]);
+        assert_eq!(rows[0].recovery, "ok");
+        let raw = std::fs::read_to_string(dir.path().join("rehearsal_data.csv")).unwrap();
+        let want: Vec<String> = rows[0].scores.iter().flatten().map(|v| v.to_string()).collect();
+        assert_eq!(raw.trim(), want.join(","));
     }
 }

@@ -28,11 +28,6 @@ pub fn get_rehearsal_template_dir() -> PathBuf {
     get_exe_dir().join("resources").join("template").join("rehearsal")
 }
 
-/// Returns the tesseract directory: `<exe_dir>/tesseract/`
-pub fn get_tesseract_dir() -> PathBuf {
-    get_exe_dir().join("tesseract")
-}
-
 /// Returns the output directory: `<exe_dir>/output/`
 pub fn get_output_dir() -> PathBuf {
     get_exe_dir().join("output")

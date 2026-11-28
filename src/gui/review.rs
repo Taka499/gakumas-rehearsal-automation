@@ -38,6 +38,12 @@ impl ReviewController {
         Self { state: None }
     }
 
+    /// Whether the review window is open (it holds rows in memory that a later
+    /// save would write back, so bulk CSV rewrites wait until it is closed).
+    pub fn is_open(&self) -> bool {
+        self.state.as_ref().is_some_and(|r| r.open)
+    }
+
     /// Load `session_path`'s results into the review window and open it.
     pub fn open(&mut self, session_path: PathBuf) {
         match load_review_rows(&session_path) {
