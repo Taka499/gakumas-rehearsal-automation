@@ -9,7 +9,7 @@ When writing complex features or significant refactors, use an ExecPlan (as desc
 When working on execution plans (ExecPlans), always read the full plan document completely before beginning any implementation or summarization. Confirm understanding by listing all milestones/phases before proceeding.
 
 Active ExecPlans (keep their `Progress` sections current; each is self-contained):
-- (none)
+- `docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` — keep one WGC capture session open per series instead of one per capture, because per-capture sessions slow down steadily over long series (0.12 → 0.28 s per button check and ~0.18 MB/rehearsal over 2,000 rehearsals in one instance); M1 offline probe (growth reproduction, frame cadence, freshness, capture border) → M2 implementation → M3 ≥ 2,000-rehearsal live run.
 
 Completed ExecPlans (immutable history — one line each; full context, decisions, and evidence live in the plan file, durable rules in the ADRs and module notes below):
 - `docs/EXECPLAN_RESUME_AUTOMATION.md` — resume an interrupted automation run into its session folder (committed d968a4a; acceptance passed).
