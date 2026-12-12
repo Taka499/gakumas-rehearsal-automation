@@ -14,7 +14,7 @@ After this plan the app opens one capture session when a series starts, keeps it
 
 - [x] (2026-11-29) Plan drafted on branch `feature/single-capture-session` (from `main` at the custom-OCR-model merge `ee16b1b`).
 - [x] (2026-12-13) M1 part 1: probes written (`src/capture/screenshot.rs` test module `session_probes`); persistent-session prototype measured (60 fps cadence, ~12 ms wait + ~2 ms copy, limit never hit, memory flat over 2,000 requests); capture border seen by default and removed by `SetIsBorderRequired(false)` (developer-observed).
-- [ ] M1 (prototyping): offline probe — reproduce the per-session growth in a test process; prototype a persistent session and measure frame cadence, freshness, latency, border visibility, and growth over a long run.
+- [x] (2026-12-13) M1 complete: 60,000-capture comparison — per-capture sessions 17 → 60 ms and 73 → 212 MB (growth reproduced offline); persistent session ~15 ms and 84 MB flat. Promotion criterion met; D2's limit stays at 100 ms (never hit at 60 fps).
 - [ ] M2: persistent session in `src/capture/screenshot.rs` behind the existing `capture_and_crop` interface, released at series end and after one-shot captures; tests; Codex review.
 - [ ] M3: live acceptance — a ≥ 2,000-rehearsal series in one app instance with flat capture time and memory.
 - [ ] Close-out.
@@ -28,6 +28,13 @@ After this plan the app opens one capture session when a series starts, keeps it
 - Observation (M1, 2026-12-13): the game delivers frames continuously at ~60 per second even on the static rehearsal start page, so a request rarely waits more than one frame. Over 2,000 requests (50 ms apart): wait for a frame at or after the request p50 10.3–12.1 ms, p95 14.2–14.8 ms; copy + crop p50 1.5–1.8 ms; the 100 ms "no newer frame" limit was never hit; private memory flat at 54 MB; the crop matched the per-capture path (180x102 skip region).
   Evidence: `persistent_session_probe` (`PROBE_N=2000 PROBE_BLOCK=500`): `CADENCE: 59.8 frames/s delivered`; `PERSIST 2000: wait p50 12.1 p95 14.8 ms, copy p50 1.6 ms, limit hits 0, frames 11038, private 54 MB`.
 
+
+- Observation (M1, 2026-12-13): the growth reproduces offline, in a fresh test process, so it is not caused by anything else in the app — and the persistent session does not have it. Today's path (new pool + session per capture, device and item reused), 60,000 back-to-back skip-region captures: average 17.1 → 37.1 → 60.4 ms at 5,000 / 30,000 / 60,000, in the session phase (3.6 → 25.5 ms) and the first-frame phase (10.6 → 29.8 ms), private memory 73 → 212 MB and still rising. The prototype persistent session over the same 60,000 requests: wait p50 13.2–13.8 ms, p95 15.4–15.6 ms, copy p50 1.0–1.8 ms throughout, limit never hit, 59.8 frames/s delivered, private memory 72 → 84 MB by 25,000 and flat after. (Earlier offline probes up to 4,500 captures saw no growth because it is barely visible below ~10,000.) M1's promotion criterion is met.
+  Evidence: `capture_session_growth_probe` (`PROBE_N=60000 PROBE_BLOCK=5000`, 2,256 s) and `persistent_session_probe` (`PROBE_N=60000 PROBE_BLOCK=5000 PROBE_SLEEP_MS=0`, 768 s), run back to back with the game on the rehearsal start page:
+      GROWTH   5000: avg 17.1 ms [session 3.6 frame 10.6 copy 2.2] private 73 MB
+      GROWTH  60000: avg 60.4 ms [session 25.5 frame 29.8 copy 3.9] private 212 MB
+      PERSIST  5000: wait p50 13.2 p95 15.6 ms, copy p50 1.0 ms, limit hits 0, private 72 MB
+      PERSIST 60000: wait p50 13.7 p95 15.5 ms, copy p50 1.7 ms, limit hits 0, private 84 MB
 
 ## Decision Log
 
