@@ -517,3 +517,223 @@ fn create_capture_item(hwnd: HWND, verbose: bool) -> Result<GraphicsCaptureItem>
             .context("Failed to create capture item for window")
     }
 }
+
+/// M1 prototyping probes for `docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` (ignored; need the game
+/// window open). Temporary: removed or reduced before M2's commit.
+#[cfg(test)]
+mod session_probes {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use windows::Graphics::Capture::Direct3D11CaptureFrame;
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+
+    fn init() -> HWND {
+        unsafe {
+            let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+        }
+        find_gakumas_window().expect("game window (open the game first)")
+    }
+
+    fn private_mb() -> u64 {
+        let mut pmc = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX::default();
+        pmc.cb = std::mem::size_of_val(&pmc) as u32;
+        unsafe {
+            let _ = windows::Win32::System::ProcessStatus::GetProcessMemoryInfo(
+                windows::Win32::System::Threading::GetCurrentProcess(),
+                &mut pmc as *mut _ as *mut _,
+                pmc.cb,
+            );
+        }
+        (pmc.PrivateUsage / 1_048_576) as u64
+    }
+
+    fn env_or(name: &str, default: u64) -> u64 {
+        std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    }
+
+    /// Skip-button-sized region, as detection polls it.
+    fn skip_rect() -> crate::automation::config::RelativeRect {
+        crate::automation::config::RelativeRect { x: 0.7, y: 0.78, width: 0.25, height: 0.08 }
+    }
+
+    /// Current code path (new pool + session per capture) for a long time: does the
+    /// session/frame phase grow offline as it did in the app?
+    #[test]
+    #[ignore]
+    fn capture_session_growth_probe() {
+        let hwnd = init();
+        let n = env_or("PROBE_N", 60_000);
+        let block = env_or("PROBE_BLOCK", 2_000);
+        let sleep = Duration::from_millis(env_or("PROBE_SLEEP_MS", 0));
+        take_capture_stats();
+        let started = Instant::now();
+        for i in 1..=n {
+            crate::capture::region::capture_region(hwnd, &skip_rect()).expect("capture");
+            if !sleep.is_zero() {
+                std::thread::sleep(sleep);
+            }
+            if i % block == 0 {
+                let s = take_capture_stats();
+                let c = s.count.max(1) as f64 * 1000.0;
+                println!(
+                    "GROWTH {:6}: avg {:.1} ms [setup {:.1} session {:.1} frame {:.1} copy {:.1} close {:.1}] private {} MB ({:.0} s)",
+                    i, s.total_micros as f64 / c, s.phase_micros[0] as f64 / c, s.phase_micros[1] as f64 / c,
+                    s.phase_micros[2] as f64 / c, s.phase_micros[3] as f64 / c, s.phase_micros[4] as f64 / c,
+                    private_mb(), started.elapsed().as_secs_f64()
+                );
+            }
+        }
+    }
+
+    /// Newest frame delivered by the persistent session, with its timestamp (100 ns units on
+    /// the QueryPerformanceCounter clock).
+    type Held = Arc<Mutex<Option<(Direct3D11CaptureFrame, i64)>>>;
+
+    fn now_100ns(freq: i64) -> i64 {
+        let mut c = 0i64;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut c);
+        }
+        (c as i128 * 10_000_000 / freq as i128) as i64
+    }
+
+    /// Prototype persistent session: one pool + session, a FrameArrived handler keeping only
+    /// the newest frame, and requests that wait for a frame at/after the request time.
+    #[test]
+    #[ignore]
+    fn persistent_session_probe() {
+        let hwnd = init();
+        let border_check = env_or("PROBE_BORDER_SECS", 0);
+        let n = env_or("PROBE_N", 20_000);
+        let block = env_or("PROBE_BLOCK", 1_000);
+        let sleep = Duration::from_millis(env_or("PROBE_SLEEP_MS", 50));
+        let limit = Duration::from_millis(env_or("PROBE_LIMIT_MS", 100));
+        let mut freq = 0i64;
+        unsafe {
+            let _ = QueryPerformanceFrequency(&mut freq);
+        }
+
+        let (device, context) = create_d3d11_device().unwrap();
+        let d3d_device = create_direct3d_device(&device).unwrap();
+        let item = create_capture_item(hwnd, false).unwrap();
+        let pool_size = item.Size().unwrap();
+        let res = CaptureResources { hwnd: hwnd.0 as isize, device, context, d3d_device, item, pool_size };
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &res.d3d_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            res.pool_size,
+        )
+        .unwrap();
+        let session = pool.CreateCaptureSession(&res.item).unwrap();
+        session.SetIsCursorCaptureEnabled(false).unwrap();
+
+        let held: Held = Arc::new(Mutex::new(None));
+        let arrived = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (h, a) = (held.clone(), arrived.clone());
+        let token = pool
+            .FrameArrived(&TypedEventHandler::new(move |p: &Option<Direct3D11CaptureFramePool>, _| {
+                if let Some(p) = p {
+                    while let Ok(frame) = p.TryGetNextFrame() {
+                        let t = frame.SystemRelativeTime()?.Duration;
+                        let old = h.lock().unwrap().replace((frame, t));
+                        if let Some((old, _)) = old {
+                            let _ = old.Close();
+                        }
+                        a.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            }))
+            .unwrap();
+        session.StartCapture().unwrap();
+
+        if border_check > 0 {
+            println!("BORDER: session open with the default border setting — look at the game window now ({border_check} s)");
+            std::thread::sleep(Duration::from_secs(border_check));
+            match session.SetIsBorderRequired(false) {
+                Ok(()) => println!("BORDER: SetIsBorderRequired(false) accepted — look again ({border_check} s)"),
+                Err(e) => println!("BORDER: SetIsBorderRequired(false) refused: {e}"),
+            }
+            std::thread::sleep(Duration::from_secs(border_check));
+            println!("BORDER: done");
+        }
+
+        // Frame cadence over 5 s while idle.
+        let before = arrived.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_secs(5));
+        println!("CADENCE: {:.1} frames/s delivered", (arrived.load(Ordering::Relaxed) - before) as f64 / 5.0);
+
+        let (client_rect, offset) = crate::capture::window::get_client_area_info(hwnd).unwrap();
+        let w = (client_rect.right - client_rect.left) as f32;
+        let hgt = (client_rect.bottom - client_rect.top) as f32;
+        let r = skip_rect();
+        let crop = CropBox {
+            x: offset.x as u32 + (r.x * w) as u32,
+            y: offset.y as u32 + (r.y * hgt) as u32,
+            width: (r.width * w) as u32,
+            height: (r.height * hgt) as u32,
+        };
+
+        let started = Instant::now();
+        let mut waits: Vec<f64> = Vec::new();
+        let mut copies: Vec<f64> = Vec::new();
+        let mut limit_hits = 0u64;
+        let mut first_img = None;
+        for i in 1..=n {
+            let req = now_100ns(freq);
+            let t0 = Instant::now();
+            loop {
+                let fresh = held.lock().unwrap().as_ref().map_or(false, |(_, t)| *t >= req);
+                if fresh {
+                    break;
+                }
+                if t0.elapsed() >= limit {
+                    limit_hits += 1;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            waits.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let t1 = Instant::now();
+            let img = {
+                let g = held.lock().unwrap();
+                let (frame, _) = g.as_ref().expect("a frame has arrived");
+                copy_and_crop(&res, frame, &crop, false).expect("copy")
+            };
+            copies.push(t1.elapsed().as_secs_f64() * 1000.0);
+            if first_img.is_none() {
+                first_img = Some(img);
+            }
+            if !sleep.is_zero() {
+                std::thread::sleep(sleep);
+            }
+            if i % block == 0 {
+                let pct = |v: &mut Vec<f64>, q: f64| {
+                    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    v[((v.len() - 1) as f64 * q) as usize]
+                };
+                println!(
+                    "PERSIST {:6}: wait p50 {:.1} p95 {:.1} ms, copy p50 {:.1} ms, limit hits {} , frames {} , private {} MB ({:.0} s)",
+                    i, pct(&mut waits, 0.5), pct(&mut waits, 0.95), pct(&mut copies, 0.5), limit_hits,
+                    arrived.load(Ordering::Relaxed), private_mb(), started.elapsed().as_secs_f64()
+                );
+                waits.clear();
+                copies.clear();
+                limit_hits = 0;
+            }
+        }
+        // Compare one crop with the current per-capture path.
+        let old = crate::capture::region::capture_region(hwnd, &skip_rect()).unwrap();
+        let new = first_img.unwrap();
+        println!("CROP: persistent {:?}, per-capture {:?}", new.dimensions(), old.dimensions());
+
+        let _ = pool.RemoveFrameArrived(token);
+        let _ = session.Close();
+        let _ = pool.Close();
+        if let Some((f, _)) = held.lock().unwrap().take() {
+            let _ = f.Close();
+        }
+    }
+}

@@ -13,6 +13,7 @@ After this plan the app opens one capture session when a series starts, keeps it
 ## Progress
 
 - [x] (2026-11-29) Plan drafted on branch `feature/single-capture-session` (from `main` at the custom-OCR-model merge `ee16b1b`).
+- [x] (2026-12-13) M1 part 1: probes written (`src/capture/screenshot.rs` test module `session_probes`); persistent-session prototype measured (60 fps cadence, ~12 ms wait + ~2 ms copy, limit never hit, memory flat over 2,000 requests); capture border seen by default and removed by `SetIsBorderRequired(false)` (developer-observed).
 - [ ] M1 (prototyping): offline probe — reproduce the per-session growth in a test process; prototype a persistent session and measure frame cadence, freshness, latency, border visibility, and growth over a long run.
 - [ ] M2: persistent session in `src/capture/screenshot.rs` behind the existing `capture_and_crop` interface, released at series end and after one-shot captures; tests; Codex review.
 - [ ] M3: live acceptance — a ≥ 2,000-rehearsal series in one app instance with flat capture time and memory.
@@ -21,7 +22,11 @@ After this plan the app opens one capture session when a series starts, keeps it
 
 ## Surprises & Discoveries
 
-(None yet.)
+- Observation (M1, 2026-12-13): an open WGC session on this machine (Windows 11 Home build 26300) draws a coloured (pinkish) border around the game window; `GraphicsCaptureSession::SetIsBorderRequired(false)` is accepted by this unpackaged app (no capability request needed) and removes the border while the session stays open. So the persistent session can be borderless and the border question needs no user decision.
+  Evidence: `persistent_session_probe` with `PROBE_BORDER_SECS=30`, run twice; the developer watched the window with a stopwatch: border visible 0–30 s (default), gone from ~30 s (after `SetIsBorderRequired(false)`); the probe printed "SetIsBorderRequired(false) accepted".
+
+- Observation (M1, 2026-12-13): the game delivers frames continuously at ~60 per second even on the static rehearsal start page, so a request rarely waits more than one frame. Over 2,000 requests (50 ms apart): wait for a frame at or after the request p50 10.3–12.1 ms, p95 14.2–14.8 ms; copy + crop p50 1.5–1.8 ms; the 100 ms "no newer frame" limit was never hit; private memory flat at 54 MB; the crop matched the per-capture path (180x102 skip region).
+  Evidence: `persistent_session_probe` (`PROBE_N=2000 PROBE_BLOCK=500`): `CADENCE: 59.8 frames/s delivered`; `PERSIST 2000: wait p50 12.1 p95 14.8 ms, copy p50 1.6 ms, limit hits 0, frames 11038, private 54 MB`.
 
 
 ## Decision Log
