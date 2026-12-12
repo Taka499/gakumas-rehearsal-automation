@@ -15,10 +15,10 @@ pub enum Freshness {
     Use,
     /// No suitable frame yet: sleep briefly and ask again.
     Wait,
-    /// Frames exist but none newer arrived within the limit. Windows delivers a
-    /// frame only when the window's content changes, so the newest frame still
-    /// shows the window as it is: use it.
-    UseUnchanged,
+    /// Frames exist but none at or after the request arrived within the limit.
+    /// The newest frame may predate a change, so it is never used: the caller
+    /// opens a new session, whose frames all postdate the request.
+    Stale,
     /// No frame at all arrived within the timeout (e.g. the window is minimized).
     TimedOut,
 }
@@ -35,7 +35,7 @@ pub fn freshness(
 ) -> Freshness {
     match newest_frame_time {
         Some(t) if t >= request_time => Freshness::Use,
-        Some(_) if waited >= limit => Freshness::UseUnchanged,
+        Some(_) if waited >= limit => Freshness::Stale,
         Some(_) => Freshness::Wait,
         None if waited >= timeout => Freshness::TimedOut,
         None => Freshness::Wait,
@@ -60,10 +60,10 @@ mod tests {
     }
 
     #[test]
-    fn older_frame_waits_until_the_limit_then_is_used_as_unchanged() {
+    fn older_frame_waits_until_the_limit_then_is_stale() {
         assert_eq!(freshness(1_000, Some(999), ms(0), LIMIT, TIMEOUT), Freshness::Wait);
         assert_eq!(freshness(1_000, Some(999), ms(99), LIMIT, TIMEOUT), Freshness::Wait);
-        assert_eq!(freshness(1_000, Some(999), ms(100), LIMIT, TIMEOUT), Freshness::UseUnchanged);
+        assert_eq!(freshness(1_000, Some(999), ms(100), LIMIT, TIMEOUT), Freshness::Stale);
     }
 
     #[test]

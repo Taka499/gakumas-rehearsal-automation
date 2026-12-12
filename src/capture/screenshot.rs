@@ -135,11 +135,12 @@ const PHASES: usize = 5;
 /// How long a capture waits when the session has delivered no frame at all.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a capture waits for a frame newer than the request before using the
-/// newest frame as "unchanged" (D2). The game delivers ~60 frames per second, so
-/// a request normally gets a newer frame within ~16 ms; 60,000 probe requests
-/// never reached this limit (`docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` M1).
-const FRESH_LIMIT: Duration = Duration::from_millis(100);
+/// How long a capture waits for a frame delivered at or after its request
+/// before giving up on the session and opening a new one (D4). The game
+/// delivers ~60 frames per second even on static screens, so a request
+/// normally gets one within ~16 ms; 60,000 probe requests never waited 100 ms
+/// (`docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` M1).
+const FRESH_LIMIT: Duration = Duration::from_millis(200);
 
 /// Frame-pool buffers: one held as "newest" by the frame-arrived handler, one free
 /// for Windows to fill.
@@ -178,6 +179,8 @@ impl PhaseTimes {
 
 /// The session produced no frame within [`FRAME_TIMEOUT`] (e.g. the window is
 /// minimized). Fresh capture objects cannot fix this, so it is not retried.
+/// (A session that has frames but delivers none newer than the request is a
+/// different failure, retried with a new session: see [`FRESH_LIMIT`].)
 #[derive(Debug)]
 struct FrameTimeout;
 
@@ -202,7 +205,7 @@ type NewestSlot = Arc<Mutex<Option<NewestFrame>>>;
 
 /// Everything a capture of one window needs, created once and kept while a
 /// series holds the session ([`hold_capture_session`]): the D3D11 device and
-/// immediate context, its WinRT wrapper, the capture item for the window, and
+/// immediate context, the capture item for the window, and
 /// one frame pool + session that keeps delivering frames into `newest`.
 /// Creating the device alone cost ~130 ms (docs/EXECPLAN_CUSTOM_OCR_MODEL.md M8),
 /// and a new session per capture slowed down steadily, so none of these is
@@ -211,16 +214,17 @@ struct CaptureResources {
     hwnd: isize,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    d3d_device: windows::Graphics::DirectX::Direct3D11::IDirect3DDevice,
     /// Kept for as long as the session that captures it.
     _item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     arrived_token: windows::Foundation::EventRegistrationToken,
     newest: NewestSlot,
-    /// The pool's current frame size; a frame of another content size means the
-    /// window was resized (`GraphicsCaptureItem::Size` keeps reporting the size
-    /// at creation), and the pool is recreated at the new size.
+    /// The pool's frame size (the window's size when the session opened). A
+    /// frame of another content size means the window was resized
+    /// (`GraphicsCaptureItem::Size` keeps reporting the size at creation); the
+    /// session is then reopened at the new size rather than the pool recreated,
+    /// so no frame of the old pool can reach a capture.
     pool_size: windows::Graphics::SizeInt32,
 }
 
@@ -277,18 +281,17 @@ pub fn hold_capture_session() -> CaptureSessionHold {
 }
 
 impl Drop for CaptureSessionHold {
+    /// The last hold closes the session (and with it the capture border Windows
+    /// may draw, and the frame copies into the pool). The count drops under the
+    /// `RESOURCES` lock, so a hold taken meanwhile by another thread either
+    /// keeps the count above zero or opens its session after this release —
+    /// never has its session closed by this one.
     fn drop(&mut self) {
+        let mut slot = RESOURCES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if HOLDERS.fetch_sub(1, Ordering::SeqCst) == 1 {
-            release_capture_resources();
+            *slot = None;
         }
     }
-}
-
-/// Drops the cached capture objects, closing the session (and with it the
-/// capture border Windows may draw, and the frame copies into the pool).
-fn release_capture_resources() {
-    let mut slot = RESOURCES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    *slot = None;
 }
 
 /// Runs the Windows Graphics Capture pipeline for `hwnd` and returns the
@@ -300,8 +303,9 @@ fn release_capture_resources() {
 /// per-pixel BGRA→RGBA crop copy → unmap. The session stays open while a
 /// [`CaptureSessionHold`] exists and is released after the capture otherwise.
 /// On a failure other than a frame timeout the cached objects are dropped and
-/// the capture is retried once with fresh ones (device loss, a stale item); a
-/// failed request always leaves the cache empty, so the next request rebuilds.
+/// the capture is retried once with fresh ones (device loss, a stale item, a
+/// session that stopped delivering new frames); a failed request always leaves
+/// the cache empty, so the next request rebuilds.
 ///
 /// `verbose` gates all logging: brightness detection polls this several times a
 /// second via `capture_region`, so only the interactive screenshot hotkey logs.
@@ -350,68 +354,62 @@ fn capture_with(
     verbose: bool,
     phases: &mut PhaseTimes,
 ) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
-    if slot.as_ref().map_or(true, |r| r.hwnd != hwnd.0 as isize) {
-        *slot = None;
-        *slot = Some(open_session(hwnd, verbose, phases)?);
-    }
-    let res = slot.as_mut().expect("capture resources were just created");
-    let mut resized = false;
-    loop {
-        let request = now_100ns();
+    // Taken before any session is opened, so every frame of a session this
+    // request opens is at or after it.
+    let request = now_100ns();
+    for _ in 0..2 {
+        if slot.as_ref().map_or(true, |r| r.hwnd != hwnd.0 as isize) {
+            *slot = None;
+            *slot = Some(open_session(hwnd, verbose, phases)?);
+        }
+        let res = slot.as_ref().expect("capture resources were just created");
         let wait = Instant::now();
-        let frame_size = wait_for_frame(res, request)?;
+        let waited = wait_for_fresh_frame(res, request);
         phases.add(2, wait);
-        if frame_size == res.pool_size {
-            break;
-        }
-        // The window changed size: recreate the pool at the content size and
-        // take the next frame, so the frame is neither clipped nor padded.
-        if resized {
-            // Still resizing: the frame may be clipped or hold undefined pixels.
-            return Err(anyhow!(
-                "window size kept changing during capture ({}x{})",
-                frame_size.Width,
-                frame_size.Height
-            ));
-        }
-        if verbose {
-            crate::log(&format!(
-                "Capture size changed to {}x{}; re-capturing",
-                frame_size.Width, frame_size.Height
-            ));
-        }
-        resized = true;
-        if let Some(old) = res.newest.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            let _ = old.frame.Close();
-        }
-        res.pool.Recreate(&res.d3d_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, POOL_BUFFERS, frame_size)?;
-        res.pool_size = frame_size;
-    }
-    let copy = Instant::now();
-    let img = {
-        let newest = res.newest.lock().unwrap_or_else(|p| p.into_inner());
-        let n = newest.as_ref().ok_or_else(|| anyhow!("frame vanished before copy"))?;
-        copy_and_crop(res, &n.frame, crop, verbose)
-    };
-    phases.add(3, copy);
-    img
-}
-
-/// Waits until the newest delivered frame may serve a request made at
-/// `request` (100 ns QPC units) and returns that frame's content size.
-fn wait_for_frame(res: &CaptureResources, request: i64) -> Result<windows::Graphics::SizeInt32> {
-    let waiting = Instant::now();
-    loop {
-        let (time, size) = {
+        waited?;
+        // Check the size and copy under one lock, so the frame copied is the
+        // frame checked (the handler may replace the newest frame at any time,
+        // only ever with a later one).
+        let copy = Instant::now();
+        let copied = {
             let newest = res.newest.lock().unwrap_or_else(|p| p.into_inner());
-            match newest.as_ref() {
-                Some(n) => (Some(n.time), Some(n.size)),
-                None => (None, None),
+            let n = newest.as_ref().ok_or_else(|| anyhow!("frame vanished before copy"))?;
+            if n.size == res.pool_size {
+                Some(copy_and_crop(res, &n.frame, crop, verbose))
+            } else {
+                if verbose {
+                    crate::log(&format!(
+                        "Capture size changed to {}x{}; reopening the capture session",
+                        n.size.Width, n.size.Height
+                    ));
+                }
+                None
             }
         };
+        phases.add(3, copy);
+        match copied {
+            Some(img) => return img,
+            // The window was resized: a new session is sized to the window and
+            // its frames are all after the request.
+            None => *slot = None,
+        }
+    }
+    Err(anyhow!("window size kept changing during capture"))
+}
+
+/// Waits until the newest delivered frame was delivered at or after `request`
+/// (100 ns QPC units).
+fn wait_for_fresh_frame(res: &CaptureResources, request: i64) -> Result<()> {
+    let waiting = Instant::now();
+    loop {
+        let time = res.newest.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|n| n.time);
         match freshness(request, time, waiting.elapsed(), FRESH_LIMIT, FRAME_TIMEOUT) {
-            Freshness::Use | Freshness::UseUnchanged => {
-                return Ok(size.expect("a frame exists when it is usable"));
+            Freshness::Use => return Ok(()),
+            Freshness::Stale => {
+                return Err(anyhow!(
+                    "no frame newer than the request within {} ms",
+                    FRESH_LIMIT.as_millis()
+                ))
             }
             Freshness::TimedOut => return Err(anyhow::Error::new(FrameTimeout)),
             Freshness::Wait => std::thread::sleep(Duration::from_millis(1)),
@@ -491,7 +489,6 @@ fn open_session(hwnd: HWND, verbose: bool, phases: &mut PhaseTimes) -> Result<Ca
         hwnd: hwnd.0 as isize,
         device,
         context,
-        d3d_device,
         _item: item,
         pool,
         session,
