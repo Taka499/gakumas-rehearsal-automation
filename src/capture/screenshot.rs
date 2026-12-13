@@ -761,4 +761,77 @@ mod live_checks {
             }
         }
     }
+
+    /// M3 investigation: run one suspected app component (`PROBE_SUSPECT` = `perf`
+    /// for the developer-mode performance monitor sampled every 100 ms instead of
+    /// every 10 s, `ocr` for the OCR models reading a fixture screenshot nonstop,
+    /// `none` for a control) on its own thread while this thread makes held
+    /// captures at ~5 per second, as detection does. Prints capture time and
+    /// memory every `PROBE_REPORT_SECS` (default 60) for `PROBE_SECS` (default 900).
+    #[test]
+    #[ignore]
+    fn suspect_stress_probe() {
+        let hwnd = init();
+        let env = |name: &str, d: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let suspect = std::env::var("PROBE_SUSPECT").unwrap_or_else(|_| "none".into());
+        let (secs, report) = (env("PROBE_SECS", 900), env("PROBE_REPORT_SECS", 60));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let work = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (stop2, work2) = (stop.clone(), work.clone());
+        let worker = match suspect.as_str() {
+            "perf" => Some(std::thread::spawn(move || {
+                let mut sampler = crate::perf_monitor::Sampler::new();
+                while !stop2.load(Ordering::Relaxed) {
+                    let _ = sampler.sample();
+                    work2.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })),
+            "ocr" => Some(std::thread::spawn(move || {
+                crate::automation::config::init_config();
+                let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+                let cfg: crate::automation::config::AutomationConfig =
+                    serde_json::from_str(&std::fs::read_to_string(root.join("config.json")).unwrap()).unwrap();
+                let regions = cfg.ocr_regions();
+                let img = image::open(root.join("tests/fixtures/model_parity/720x1280_001_20260621_153829.png"))
+                    .expect("fixture (git lfs pull)")
+                    .to_rgba8();
+                while !stop2.load(Ordering::Relaxed) {
+                    crate::ocr::model::read_screenshot_model(&img, &regions).expect("ocr");
+                    work2.fetch_add(1, Ordering::Relaxed);
+                }
+            })),
+            "none" => None,
+            other => panic!("unknown PROBE_SUSPECT {other}"),
+        };
+        let _hold = hold_capture_session();
+        take_capture_stats();
+        let started = Instant::now();
+        let mut next = report;
+        // Timed here too: the performance monitor's sampler takes (and resets)
+        // the capture statistics itself.
+        let (mut own_n, mut own_ms) = (0u64, 0f64);
+        while started.elapsed().as_secs() < secs {
+            let t = Instant::now();
+            crate::capture::region::capture_region(hwnd, &skip_rect()).expect("capture");
+            own_n += 1;
+            own_ms += t.elapsed().as_secs_f64() * 1000.0;
+            std::thread::sleep(Duration::from_millis(200));
+            if started.elapsed().as_secs() >= next {
+                next += report;
+                let s = take_capture_stats();
+                let ms = |v: u64| v as f64 / s.count.max(1) as f64 / 1000.0;
+                println!(
+                    "SUSPECT {suspect} {:5.0} s: timed {} captures avg {:.1} ms; stats {} captures avg {:.1} ms [frame {:.1} copy {:.1} setup {:.1}] suspect runs {} private {} MB",
+                    started.elapsed().as_secs_f64(), own_n, own_ms / own_n.max(1) as f64, s.count, ms(s.total_micros), ms(s.phase_micros[2]),
+                    ms(s.phase_micros[3]), ms(s.phase_micros[0]), work.load(Ordering::Relaxed), private_mb()
+                );
+                (own_n, own_ms) = (0, 0.0);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        if let Some(w) = worker {
+            w.join().unwrap();
+        }
+    }
 }
