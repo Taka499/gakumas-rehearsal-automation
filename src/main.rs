@@ -17,6 +17,7 @@ mod feedback;
 mod gui;
 mod ocr;
 mod paths;
+mod hot_stack;
 mod perf_monitor;
 mod update;
 

@@ -118,7 +118,7 @@ Key technical details:
 - `HOTKEY_CLICK_TEST` (2): Ctrl+Shift+F9 - PostMessage click test
 - `HOTKEY_SENDINPUT_TEST` (3): Ctrl+Shift+F10 - SendInput click test
 - Output: `screenshots/gakumas_YYYYMMDD_HHMMSS.png`
-- Developer-mode performance record: `logs/perf_monitor.csv` (`src/perf_monitor.rs`, one line per 10 s: system/app CPU and memory, DWM CPU (PDH counter) and flush latency, top processes; a file with an older header is set aside at launch; `PERF:` warnings in the active log when the compositor stalls; per `docs/EXECPLAN_CUSTOM_OCR_MODEL.md` D22)
+- Developer-mode performance record: `logs/perf_monitor.csv` (`src/perf_monitor.rs`, one line per 10 s: system/app CPU and memory, DWM CPU (PDH counter) and flush latency, top processes, and — when an app thread runs above 50 % of a core — 20 call-stack samples of it folded into `hot_stacks` (`src/hot_stack.rs`; per `docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` M3); a file with an older header is set aside at launch; `PERF:` warnings in the active log when the compositor stalls; per `docs/EXECPLAN_CUSTOM_OCR_MODEL.md` D22)
 - Log: `logs/gakumas_screenshot.log` — central log for app-level/idle events only; while a session log is active, `log()` writes there exclusively (no duplication into the central log). Rotated at launch when >5 MB, keeping one `.log.1` generation
 - Reference images: `resources/template/rehearsal/*.png`
 
