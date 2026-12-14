@@ -801,7 +801,7 @@ mod live_checks {
                     work2.fetch_add(1, Ordering::Relaxed);
                 }
             })),
-            "none" => None,
+            "none" | "reopen" => None,
             other => panic!("unknown PROBE_SUSPECT {other}"),
         };
         let _hold = hold_capture_session();
@@ -811,7 +811,16 @@ mod live_checks {
         // Timed here too: the performance monitor's sampler takes (and resets)
         // the capture statistics itself.
         let (mut own_n, mut own_ms) = (0u64, 0f64);
+        // `reopen`: drop the cached device, item, pool and session every
+        // `PROBE_REOPEN_EVERY` captures (default 5), as the no-newer-frame retry does.
+        let reopen_every = if suspect == "reopen" { env("PROBE_REOPEN_EVERY", 5) } else { 0 };
+        let mut total_n = 0u64;
         while started.elapsed().as_secs() < secs {
+            total_n += 1;
+            if reopen_every > 0 && total_n % reopen_every == 0 {
+                *RESOURCES.lock().unwrap() = None;
+                work.fetch_add(1, Ordering::Relaxed);
+            }
             let t = Instant::now();
             crate::capture::region::capture_region(hwnd, &skip_rect()).expect("capture");
             own_n += 1;
