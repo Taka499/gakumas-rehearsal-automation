@@ -447,7 +447,7 @@ impl Sampler {
             }
             std::thread::sleep(STACK_GAP);
         }
-        format!("{name}:{tid}:{pct:.1} {}", crate::hot_stack::fold_stacks(&stacks, 3))
+        format!("{}:{tid}:{pct:.1} {}", crate::hot_stack::csv_safe(name), crate::hot_stack::fold_stacks(&stacks, 3))
     }
 }
 
