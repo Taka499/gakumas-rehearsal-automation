@@ -9,7 +9,7 @@ When writing complex features or significant refactors, use an ExecPlan (as desc
 When working on execution plans (ExecPlans), always read the full plan document completely before beginning any implementation or summarization. Confirm understanding by listing all milestones/phases before proceeding.
 
 Active ExecPlans (keep their `Progress` sections current; each is self-contained):
-- `docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` — keep one WGC capture session open per series instead of one per capture, because per-capture sessions slow down steadily over long series (0.12 → 0.28 s per button check and ~0.18 MB/rehearsal over 2,000 rehearsals in one instance); M1 offline probe (growth reproduction, frame cadence, freshness, capture border) → M2 implementation → M3 ≥ 2,000-rehearsal live run.
+(none)
 
 Completed ExecPlans (immutable history — one line each; full context, decisions, and evidence live in the plan file, durable rules in the ADRs and module notes below):
 - `docs/EXECPLAN_RESUME_AUTOMATION.md` — resume an interrupted automation run into its session folder (committed d968a4a; acceptance passed).
@@ -33,6 +33,7 @@ Completed ExecPlans (immutable history — one line each; full context, decision
 - `docs/EXECPLAN_CHANGELOG_AND_JP_NOTES.md` — bilingual embedded `CHANGELOG.md` + in-app 更新履歴 window + Japanese update-hint convention + flagged-only review default (shipped v0.10.0, first CHANGELOG-first release; drafting rules in the release skill + CHANGELOG header comment).
 - `docs/EXECPLAN_CUSTOM_OCR_MODEL.md` — Tesseract replaced by two project-trained CRNNs (score row + stage total, `tract-onnx`, training in `ml/ocr_model/`), dev-mode label-override apply, `legacy_tray` flag, dev-mode `logs/perf_monitor.csv`, and M8's capture-device reuse (accepted 2026-11-27: replay 0 flagged / 0 silently wrong on 6,182 rows; model-only 500-rehearsal single-instance run all `ok`, flat checks and captures; per `docs/adr/0016`; CHANGELOG text drafted in the plan for the next release).
 - `docs/EXECPLAN_SETTINGS_TAB_TIMING.md` — 実行 / 設定 tab strip; 設定 edits `loading_timeout_ms`/`result_timeout_ms`/`capture_delay_ms`/`max_click_retries` with explicit save into `config.json` (`RwLock` config global), plus typed `WaitTimeout` → Japanese status pointing at the tab (feedback `tia-tools/feedback#7`; user-accepted 2026-09-24; no ADRs).
+- `docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` — one borderless WGC capture session per series instead of one per capture (`CaptureSessionHold`; freshness rule in `capture/freshness.rs`, never a pre-request frame per its D4), plus developer-mode hot-thread stack sampling (`hot_stack.rs`); offline the per-session growth is gone (17 → 60 ms over 60,000 captures vs flat ~15 ms); accepted 2026-12-18 on a 522-rehearsal run (captures ~17 ms, polls 0.13 s, all rows `ok`); the remaining in-app slowdown on the developer's machine is a third-party hook (see Windows API Notes); no ADRs.
 
 ## Durable Decisions (ADRs)
 
@@ -129,6 +130,7 @@ Key technical details:
 - `windows` crate v0.58 feature flags must match APIs used (see Cargo.toml)
 - `SendInput` with `SetForegroundWindow` is required for game input (PostMessage is ignored)
 - Must run as Administrator if game runs elevated (UIPI restriction)
+- Third-party hooks in the app process (per `docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` Surprises 2026-12-17): on the developer's machine Teruten's `T_Prevent64.dll` (with `TDCommonLib64.dll`/`TDepend64.exe` in `C:\Windows\SysWOW64`, from company remote-desktop security software) intercepts `Direct3D11CaptureFramePool::TryGetNextFrame` inside our process and grows expensive after ~400–560 rehearsals — a thread-pool thread at ~96 % of a core, captures slowing 18 → 100+ ms, the game's loading slowing too; a fresh process is fast again. Before chasing an in-app-only slowdown in our code, read `hot_stacks` in `logs/perf_monitor.csv` (developer mode). Frames in our stripped release exe show as `gakumas-rehearsal-automation.exe+0xRVA`; decode the call before the return address to name the method.
 - egui render fns: matching on `state.status` (or iterating `state.resumable_sessions`) while mutating sibling `GuiState` fields trips `E0502`. Clone the status (`let status = state.status.clone();`) or snapshot the list into an owned `Vec` first, then mutate freely
 
 ## Design Constraints
