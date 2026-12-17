@@ -160,6 +160,10 @@ pub fn looks_like_call_return(before: &[u8; 7]) -> bool {
 
 /// The module containing `addr`, if any.
 fn module_of(addr: u64) -> Option<HMODULE> {
+    // A null address would name the executable itself (GetModuleHandleExW's null case).
+    if addr < 0x10000 {
+        return None;
+    }
     let mut module = HMODULE::default();
     let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
     unsafe { GetModuleHandleExW(flags, PCWSTR(addr as *const u16), &mut module) }.ok()?;
