@@ -977,4 +977,43 @@ mod tests {
         assert!(starts.is_empty());
         assert!(counts.is_empty());
     }
+
+    /// M1 spike (docs/EXECPLAN_SHARE_COLUMN_CARD.md): which font specification
+    /// draws Japanese in a plotters bitmap? One row per candidate; a human looks
+    /// at the PNG (missing glyphs draw as empty boxes, which also count as dark
+    /// pixels). Written to `std::env::temp_dir()`. Delete once M4's card tests
+    /// cover Japanese rendering.
+    #[test]
+    #[ignore]
+    fn japanese_text_renders_spike() {
+        let candidates: [(&str, FontFamily, FontStyle); 7] = [
+            ("sans-serif", FontFamily::SansSerif, FontStyle::Normal),
+            ("Yu Gothic", FontFamily::Name("Yu Gothic"), FontStyle::Normal),
+            ("Yu Gothic bold", FontFamily::Name("Yu Gothic"), FontStyle::Bold),
+            ("Meiryo", FontFamily::Name("Meiryo"), FontStyle::Normal),
+            ("Meiryo bold", FontFamily::Name("Meiryo"), FontStyle::Bold),
+            ("MS Gothic", FontFamily::Name("MS Gothic"), FontStyle::Normal),
+            ("Not A Font", FontFamily::Name("No Such Font Family"), FontStyle::Normal),
+        ];
+        let (w, row_h) = (900u32, 60u32);
+        let h = row_h * candidates.len() as u32;
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        {
+            let root = BitMapBackend::with_buffer(&mut rgb, (w, h)).into_drawing_area();
+            root.fill(&WHITE).unwrap();
+            for (i, (name, family, fstyle)) in candidates.iter().enumerate() {
+                let y = (i as u32 * row_h + 15) as i32;
+                let style = (family.clone(), 28, *fstyle).into_font().color(&BLACK);
+                let text = format!("{name}: 最大 中央値 平均 Q1 Q3 522 回");
+                match root.draw_text(&text, &style, (10, y)) {
+                    Ok(()) => println!("{name}: drawn"),
+                    Err(e) => println!("{name}: draw error: {e}"),
+                }
+            }
+            root.present().unwrap();
+        }
+        let out = std::env::temp_dir().join("japanese_text_spike.png");
+        image::RgbImage::from_raw(w, h, rgb).unwrap().save(&out).unwrap();
+        println!("wrote {}", out.display());
+    }
 }

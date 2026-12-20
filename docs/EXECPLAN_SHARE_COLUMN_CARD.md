@@ -21,7 +21,7 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 ## Progress
 
 - [x] (2026-12-20 09:26Z) Branch `feature/share-column-card` created from up-to-date `main` (f7849a5); plan drafted.
-- [ ] M1 — spike: Japanese text renders in a plotters bitmap.
+- [x] (2026-12-20 10:05Z) M1 — spike: Japanese text renders in a plotters bitmap. Meiryo / Yu Gothic / MS Gothic draw Japanese by family name (regular and bold); `sans-serif` and any uninstalled family name draw the Latin text only and silently omit Japanese. Font choice for the card is therefore by file existence (see Decision Log). Spike test `analysis::charts::tests::japanese_text_renders_spike` kept (`#[ignore]`) until M4's tests replace it.
 - [ ] M2 — one shared column geometry for the live figure (render + hit-testing).
 - [ ] M3 — the statistics table is always fully visible.
 - [ ] M4 — the column share-card renderer.
@@ -31,11 +31,21 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 
 ## Surprises & Discoveries
 
+- Observation: plotters never errors on text it cannot draw. With `FontFamily::SansSerif`, Japanese characters are simply omitted (no tofu boxes); an uninstalled family name (`"No Such Font Family"`) silently falls back to the same sans-serif and also omits Japanese. Consequence for tests: because missing glyphs leave blank space, an ink-presence check (dark pixels where a Japanese label should be) is a valid test that the font resolved.
+  Evidence: spike `GAKUMAS_NO_MANIFEST=1 cargo test --bin gakumas-rehearsal-automation japanese_text_renders_spike -- --ignored --nocapture` printed `drawn` for all seven candidates (no errors); the PNG showed rows `sans-serif:    Q1 Q3 522` and `Not A Font:    Q1 Q3 522` with gaps where 最大 中央値 平均 … 回 should be, while Yu Gothic, Yu Gothic bold, Meiryo, Meiryo bold and MS Gothic rendered the full line.
+
+- Observation: the crate has no library target, so tests are selected with `--bin gakumas-rehearsal-automation` (`cargo test --lib` fails with "no library targets found").
+  Evidence: `error: no library targets found in package gakumas-rehearsal-automation`.
+
 - Observation: the portrait/label strip under the live figure is positioned with a hand-written `chart_left = 80`, `chart_width = 1100`, but plotters places the plotting area at x = margin (20) + y-label area (80) = 100 through 1180. The portraits are therefore centred up to ~19 px (canvas pixels) left of their boxes, worst at S1C1 and nearly zero at S3C3. Not yet measured on a rendered image — M2 confirms it.
   Evidence: `src/analysis/charts.rs::render_live_box_plot_rgba` (`let chart_left = 80i32; // Match y_label_area_size`) versus `ChartBuilder::on(&upper).margin(20).y_label_area_size(80)`; `draw_column_labels` computes `center_x = chart_left + idx*chart_width/9 + box_width/2` = 141 for S1C1, while the box centre is 100 + 0.5 × 120 = 160.
 
 
 ## Decision Log
+
+- Decision: the card's Japanese font is chosen at render time by checking for the font file, in the order Meiryo (`C:\Windows\Fonts\meiryo.ttc`) → Yu Gothic (`YuGothM.ttc`) → MS Gothic (`msgothic.ttc`), and passed to plotters as `FontFamily::Name("Meiryo" | "Yu Gothic" | "MS Gothic")`. If none exists, the card falls back to English labels (Max, Q3, Med, Q1, Min, Avg, "N runs") with `sans-serif`, so it stays readable rather than losing its labels. The choice lives in a pure function taking a file-exists predicate, so it is unit-testable.
+  Rationale: M1 showed plotters (font-kit) silently substitutes `sans-serif` for a missing family name and then silently drops every Japanese glyph — no error, no placeholder box — so "ask for the name and hope" would produce label-less cards on a machine without the font. Meiryo first because its regular weight is the most legible of the three at card sizes (Yu Gothic's regular reads light/thin in the spike image); `src/gui/mod.rs::setup_fonts` checks the same three files.
+  Date/Author: 2026-12-20 / agent.
 
 - Decision: share by a visible control (copy icon on the portrait + clickable column), not by right-click alone.
   Rationale: right-click is undiscoverable; users must be able to see that a column can be shared. User decision, 2026-12-20.
@@ -58,8 +68,8 @@ To see it working: build and launch the app, enable the live plot, open a sessio
   Date/Author: 2026-12-20 / agent.
 
 - Decision: left-click on a column copies that column's card. Right-click on the figure keeps its current behaviour (copy the whole nine-column figure).
-  Rationale: the whole-figure right-click copy shipped earlier (`docs/EXECPLAN_IMAGE_COPY_TO_CLIPBOARD.md`) and users may rely on it; if right-click on a column also produced a card, the full figure could no longer be copied at all, because the columns cover the whole plotting area. OPEN for the user: if they would rather right-click give the card too, the full-figure copy needs another home. Revisit in M6.
-  Date/Author: 2026-12-20 / agent.
+  Rationale: the whole-figure right-click copy shipped earlier (`docs/EXECPLAN_IMAGE_COPY_TO_CLIPBOARD.md`) and users may rely on it; if right-click on a column also produced a card, the full figure could no longer be copied at all, because the columns cover the whole plotting area. Confirmed by the user 2026-12-20 ("keep right-click for the full figure").
+  Date/Author: 2026-12-20 / agent, confirmed by user.
 
 - Decision: the table's nine data columns are aligned under the figure's nine boxes (same x extents on screen), and its row-label column occupies the width of the figure's y-axis area.
   Rationale: today the table has ten equal columns spanning the panel, so table column k is not under box k. Alignment is what makes "a column" one visual object from box to bottom row, and it lets one hit-test rect per column cover box, portrait and numbers.
@@ -115,7 +125,7 @@ The build emits ~30 known warnings; only `error` lines are failures. The app mus
 
 ### Milestone 1 — spike: Japanese text in a plotters bitmap
 
-The card draws Japanese labels with plotters, and today plotters only ever draws Latin text ("Score", "S1C1"). plotters 0.3 with default features renders text through font-kit, which looks fonts up by family name; it does not fall back to another font for missing glyphs, so `"sans-serif"` may resolve to a font without kana/kanji and draw empty boxes. This milestone proves which font specification works before any card code exists.
+The card draws Japanese labels with plotters, and today plotters only ever draws Latin text ("Score", "S1C1"). plotters 0.3 with default features renders text through font-kit, which looks fonts up by family name; it does not fall back to another font for missing glyphs, so `"sans-serif"` may resolve to a font without kana/kanji. (Result, see Surprises: such glyphs are silently omitted, not drawn as boxes.) This milestone proves which font specification works before any card code exists.
 
 Add an `#[ignore]`d test in `src/analysis/charts.rs` (`japanese_text_renders_spike`) that draws 「最大 中央値 平均 522 回」 into a small `BitMapBackend` buffer once with `("sans-serif", 24)` and once with `(FontFamily::Name("Yu Gothic"), 24)` (then "Meiryo", "MS Gothic"), saves each to `$TMPDIR`, and asserts that the text area has dark pixels. Look at the PNGs. Record the working family name in the Decision Log. If no family name works, the fallback is plotters' `ab_glyph` feature with `plotters::style::register_font` fed the same `.ttc` bytes `setup_fonts` loads (`C:\Windows\Fonts\YuGothM.ttc`, `meiryo.ttc`, `msgothic.ttc`) — record that switch as a decision too. Result: a known-good way to draw Japanese in a bitmap, with evidence. Delete the spike test once M4's real tests cover Japanese rendering.
 
@@ -168,7 +178,7 @@ Release-build the app (`scripts/build.ps1`) and hand it to the user for a real-U
 From `C:\Work\GitRepos\gakumas-rehearsal-automation` on branch `feature/share-column-card`:
 
     GAKUMAS_NO_MANIFEST=1 cargo test                                       # after each milestone; all pass
-    GAKUMAS_NO_MANIFEST=1 cargo test japanese_text_renders_spike -- --ignored   # M1, then view PNGs in $TMPDIR
+    GAKUMAS_NO_MANIFEST=1 cargo test --bin gakumas-rehearsal-automation japanese_text_renders_spike -- --ignored --nocapture   # M1; prints the PNG path (std::env::temp_dir())
     powershell -ExecutionPolicy Bypass -File scripts/build.ps1             # M3, M5, M6 release builds
 
 Commit after each milestone's tests pass (small commits, `feat:` / `fix:` / `test:` / `docs:` prefixes, no attribution trailers). Update `Progress` with a timestamp (read the clock with `date -u`) at every stopping point.
@@ -197,7 +207,17 @@ All steps are code edits on a feature branch; re-running tests and builds is saf
 
 ## Artifacts and Notes
 
-(Filled during implementation: spike PNG observations, a description of a rendered card, test transcripts, the drafted CHANGELOG text.)
+M1 spike image (`japanese_text_spike.png`, 900 × 420, one row per candidate, 28 px text 「<name>: 最大 中央値 平均 Q1 Q3 522 回」), as observed:
+
+    sans-serif:      Q1 Q3 522                      <- Japanese omitted
+    Yu Gothic:       最大 中央値 平均 Q1 Q3 522 回   (thin/light weight)
+    Yu Gothic bold:  最大 中央値 平均 Q1 Q3 522 回
+    Meiryo:          最大 中央値 平均 Q1 Q3 522 回   (clearest regular weight)
+    Meiryo bold:     最大 中央値 平均 Q1 Q3 522 回
+    MS Gothic:       最大 中央値 平均 Q1 Q3 522 回   (monospaced, bitmap-like)
+    Not A Font:      Q1 Q3 522                      <- silent fallback, Japanese omitted
+
+(Still to fill: a description of a rendered card, test transcripts, the drafted CHANGELOG text.)
 
 
 ## Interfaces and Dependencies
