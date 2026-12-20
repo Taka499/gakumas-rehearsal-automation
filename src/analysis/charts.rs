@@ -824,7 +824,7 @@ pub const COMBINED_ICON_HEIGHT: u32 = 80;
 /// ready for `egui::ColorImage::from_rgba_unmultiplied`. No file is written. This
 /// mirrors `generate_combined_box_plot` (same colors and box geometry) but targets an
 /// in-memory buffer for the live GUI view. Per-column statistics are NOT drawn here;
-/// the GUI shows them as a separate live-updating table (see `render_live_stats_table`).
+/// the GUI shows them as a separate live-updating table (see `render_live_figure`).
 pub fn render_live_box_plot_rgba(
     stats: &super::statistics::DataSetStats,
     icons: Option<&ColumnIcons>,

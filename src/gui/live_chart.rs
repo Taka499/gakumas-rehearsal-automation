@@ -104,7 +104,11 @@ impl LiveChartCache {
             Ok((w, h, rgba)) => {
                 let color =
                     egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                let tex = ctx.load_texture("live_box_plot", color, egui::TextureOptions::LINEAR);
+                // Mipmaps keep the figure's text and lines clean when a small
+                // window shrinks it to a fraction of its size.
+                let options = egui::TextureOptions::LINEAR
+                    .with_mipmap_mode(Some(egui::TextureFilter::Linear));
+                let tex = ctx.load_texture("live_box_plot", color, options);
                 self.tex = Some(tex);
                 self.total = included.len();
                 self.excluded = excluded;

@@ -5,6 +5,7 @@
 use eframe::egui::{self, Color32, RichText, TextureHandle, Vec2};
 
 use super::copyable::CopyToast;
+use super::live_layout::{layout_live_panel, TABLE_ROWS};
 use super::resume_icons::{self, ResumeIconCache};
 use super::state::{AutomationStatus, GuiState, ReviewState};
 use crate::analysis::statistics::{ColumnStats, DataSetStats};
@@ -18,6 +19,21 @@ const SCORE_COLUMN_LABELS: [&str; 9] = [
     "S1C1", "S1C2", "S1C3", "S2C1", "S2C2", "S2C3", "S3C1", "S3C2", "S3C3",
 ];
 
+/// egui families of the live table: the fonts of the figure above it.
+const TABLE_TEXT_FONT: &str = "table_text";
+const TABLE_NUMBER_FONT: &str = "table_number";
+
+/// Adds the live table's families to `fonts`.
+pub fn add_table_fonts(fonts: &mut egui::FontDefinitions) {
+    for (name, bytes) in [
+        (TABLE_TEXT_FONT, crate::analysis::fonts::TEXT_BOLD),
+        (TABLE_NUMBER_FONT, crate::analysis::fonts::NUMBER_MEDIUM),
+    ] {
+        fonts.font_data.insert(name.to_owned(), egui::FontData::from_static(bytes));
+        fonts.families.insert(egui::FontFamily::Name(name.into()), vec![name.to_owned()]);
+    }
+}
+
 /// Abbreviate a score for the compact live table: values >= 1000 use a "k" suffix
 /// (e.g. 284103 -> "284k", 1340813 -> "1341k"); smaller values are shown whole.
 /// Keeps each cell narrow enough that nine columns fit side by side.
@@ -30,32 +46,18 @@ pub fn abbrev_k(v: f64) -> String {
     }
 }
 
-/// Font size for the live statistics table — large enough to read comfortably.
-const STAT_TABLE_FONT: f32 = 16.0;
-
-/// A single centered table cell, so values sit centered in their equal-width column.
-fn stat_cell(ui: &mut egui::Ui, text: &str, strong: bool) {
-    let mut rt = RichText::new(text).size(STAT_TABLE_FONT);
-    if strong {
-        rt = rt.strong();
-    }
-    ui.with_layout(
-        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-        |ui| {
-            ui.label(rt);
-        },
-    );
-}
-
-/// Render the live per-column statistics as a six-row, nine-column table that updates
-/// as the run progresses. Rows are Avg, Med, Max, Min, Q1, Q3; columns are S1C1..S3C3.
-/// Values use the `abbrev_k` "k" abbreviation so the numbers fit. The ten columns are
-/// sized to span the full panel width. This replaces the statistics text that used to
-/// be drawn inside the plot image.
-pub fn render_live_stats_table(ui: &mut egui::Ui, stats: &DataSetStats) {
+/// Draw the live figure with its statistics table beneath, filling what is left
+/// of `ui`. The table is always whole (see `live_layout`). Rows are Avg, Med,
+/// Max, Min, Q1, Q3; columns are S1C1..S3C3, each under its box; values use the
+/// `abbrev_k` abbreviation so they fit. Returns the figure's response, which
+/// senses clicks; without `live` data the space stays empty.
+pub fn render_live_figure(
+    ui: &mut egui::Ui,
+    live: Option<(egui::TextureId, Vec2, &DataSetStats)>,
+) -> Option<egui::Response> {
     // Each metric is a name plus a field accessor (non-capturing closures coerce to
     // function pointers, so they share one type and live in a single array).
-    let metrics: [(&str, fn(&ColumnStats) -> f64); 6] = [
+    let metrics: [(&str, fn(&ColumnStats) -> f64); TABLE_ROWS - 1] = [
         ("Avg", |c| c.mean),
         ("Med", |c| c.median),
         ("Max", |c| c.max as f64),
@@ -64,32 +66,43 @@ pub fn render_live_stats_table(ui: &mut egui::Ui, stats: &DataSetStats) {
         ("Q3", |c| c.quartile_3),
     ];
 
-    // Equal-width columns (label + 9 data) that together fill the panel width.
-    const NUM_COLS: f32 = 10.0;
-    let spacing = ui.spacing().item_spacing.x;
-    let col_w = ((ui.available_width() - spacing * (NUM_COLS - 1.0)) / NUM_COLS).max(36.0);
+    let avail = ui.available_rect_before_wrap();
+    // Claim the whole area: a resizable panel takes its content's width, so it
+    // would shrink to whatever the figure (or its absence) leaves used.
+    ui.allocate_rect(avail, egui::Sense::hover());
+    let (texture, figure_px, stats) = live?;
+    // In a window too narrow for the panel's minimum width, `avail` runs past the
+    // visible area; lay out only within what shows.
+    let layout = layout_live_panel(avail.intersect(ui.clip_rect()), figure_px);
 
-    egui::Grid::new("live_stats_table")
-        .striped(true)
-        .num_columns(NUM_COLS as usize)
-        .min_col_width(col_w)
-        .max_col_width(col_w)
-        .show(ui, |ui| {
-            // Header row: blank corner cell, then the nine column labels.
-            stat_cell(ui, "", true);
-            for label in SCORE_COLUMN_LABELS {
-                stat_cell(ui, label, true);
-            }
-            ui.end_row();
+    // Images are Sense::hover() by default; without an explicit click sense,
+    // secondary_clicked() never fires.
+    let figure = ui.put(
+        layout.figure,
+        egui::Image::new((texture, layout.figure.size())).sense(egui::Sense::click()),
+    );
 
-            for (name, accessor) in metrics {
-                stat_cell(ui, name, true);
-                for col in &stats.columns {
-                    stat_cell(ui, &abbrev_k(accessor(col)), false);
-                }
-                ui.end_row();
-            }
-        });
+    let cell = |ui: &mut egui::Ui, row, column, text: &str, family: &str| {
+        let family = egui::FontFamily::Name(family.into());
+        let mut text = RichText::new(text).font(egui::FontId::new(layout.font, family));
+        if row == 0 || column == None {
+            text = text.strong();
+        }
+        ui.put(layout.cell(row, column), egui::Label::new(text).extend());
+    };
+    for row in (1..TABLE_ROWS).step_by(2) {
+        ui.painter().rect_filled(layout.row(row), 0.0, ui.visuals().faint_bg_color);
+    }
+    for (k, label) in SCORE_COLUMN_LABELS.iter().enumerate() {
+        cell(ui, 0, Some(k), label, TABLE_TEXT_FONT);
+    }
+    for (i, (name, accessor)) in metrics.into_iter().enumerate() {
+        cell(ui, i + 1, None, name, TABLE_TEXT_FONT);
+        for (k, column) in stats.columns.iter().enumerate() {
+            cell(ui, i + 1, Some(k), &abbrev_k(accessor(column)), TABLE_NUMBER_FONT);
+        }
+    }
+    Some(figure)
 }
 
 /// Renders a run-count input: a numeric DragValue (drag or click-to-type,
@@ -851,4 +864,101 @@ fn render_resume_section(
                 actions.refresh_resumable = true;
             }
         });
+}
+
+#[cfg(test)]
+mod live_figure_tests {
+    use super::*;
+
+    /// Every text the live panel draws in a window of `size`, as
+    /// `(text, where it is, visible area)`, after the layout has settled.
+    fn texts(size: Vec2) -> Vec<(String, egui::Rect, egui::Rect)> {
+        let rows: Vec<[[u32; 3]; 3]> = vec![[[1_199_234; 3]; 3]; 5];
+        let stats = DataSetStats::from_score_rows(&rows);
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        add_table_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let out = ctx.run(input, |ctx| {
+                egui::SidePanel::left("guide").exact_width(300.0).show(ctx, |_| {});
+                egui::SidePanel::right("live").default_width(760.0).min_width(380.0).show(
+                    ctx,
+                    |ui| {
+                        ui.heading("heading");
+                        let size = Vec2::new(1200.0, 670.0);
+                        render_live_figure(ui, Some((egui::TextureId::default(), size, &stats)));
+                    },
+                );
+            });
+            shapes = out.shapes;
+        }
+        shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    s.clip_rect.intersect(screen),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn panel_keeps_its_width_with_and_without_data() {
+        let stats = DataSetStats::from_score_rows(&[[[500_000; 3]; 3]; 5]);
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        add_table_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        // A wide, short window: the figure is far narrower than the panel.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1380.0, 450.0));
+        for frame in 0..8 {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut width = 0.0;
+            let _ = ctx.run(input, |ctx| {
+                let panel = egui::SidePanel::right("live").default_width(760.0).min_width(380.0);
+                width = panel
+                    .show(ctx, |ui| {
+                        let size = Vec2::new(1200.0, 670.0);
+                        let live = (egui::TextureId::default(), size, &stats);
+                        render_live_figure(ui, (frame >= 4).then_some(live));
+                    })
+                    .response
+                    .rect
+                    .width();
+            });
+            assert!((width - 760.0).abs() < 20.0, "frame {frame}: {width}");
+        }
+    }
+
+    #[test]
+    fn whole_table_is_visible_at_every_window_size() {
+        for (w, h) in
+            [(1380.0, 760.0), (560.0, 450.0), (1380.0, 450.0), (2400.0, 450.0), (700.0, 1400.0)]
+        {
+            let texts = texts(Vec2::new(w, h));
+            for name in ["Avg", "Med", "Max", "Min", "Q1", "Q3"] {
+                assert_eq!(texts.iter().filter(|t| t.0 == name).count(), 1, "{w}x{h}: {name}");
+            }
+            assert_eq!(texts.iter().filter(|t| t.0 == "1199k").count(), 54, "{w}x{h}");
+            for (text, rect, visible) in &texts {
+                assert!(visible.contains_rect(*rect), "{w}x{h}: {text} at {rect:?}, visible {visible:?}");
+            }
+            // Texts side by side in a row keep a readable gap.
+            for (i, a) in texts.iter().enumerate() {
+                for b in &texts[i + 1..] {
+                    if a.1.y_range().contains(b.1.center().y) {
+                        let gap = (b.1.left() - a.1.right()).max(a.1.left() - b.1.right());
+                        assert!(gap >= 2.0, "{w}x{h}: {} and {} are {gap} apart", a.0, b.0);
+                    }
+                }
+            }
+        }
+    }
 }

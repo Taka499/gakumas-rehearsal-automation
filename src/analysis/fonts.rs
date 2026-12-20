@@ -19,8 +19,8 @@ pub const NUMBER: &str = "IBM Plex Sans";
 const PLOTTERS_DEFAULT: &str = "sans-serif";
 
 const TEXT_REGULAR: &[u8] = include_bytes!("../../resources/fonts/LINESeedJP-Regular.ttf");
-const TEXT_BOLD: &[u8] = include_bytes!("../../resources/fonts/LINESeedJP-Bold.ttf");
-const NUMBER_MEDIUM: &[u8] = include_bytes!("../../resources/fonts/IBMPlexSans-Medium.ttf");
+pub const TEXT_BOLD: &[u8] = include_bytes!("../../resources/fonts/LINESeedJP-Bold.ttf");
+pub const NUMBER_MEDIUM: &[u8] = include_bytes!("../../resources/fonts/IBMPlexSans-Medium.ttf");
 const NUMBER_BOLD: &[u8] = include_bytes!("../../resources/fonts/IBMPlexSans-Bold.ttf");
 
 /// Registers the embedded fonts with plotters, once per process.

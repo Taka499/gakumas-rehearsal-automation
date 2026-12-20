@@ -6,6 +6,7 @@ mod changelog;
 pub(crate) mod clipboard;
 pub(crate) mod copyable;
 mod live_chart;
+mod live_layout;
 pub mod render;
 mod resume_icons;
 mod review;
@@ -335,6 +336,7 @@ impl GuiApp {
             crate::log("Warning: Could not load Japanese font. Text may not display correctly.");
         }
 
+        render::add_table_fonts(&mut fonts);
         ctx.set_fonts(fonts);
     }
 
@@ -1299,61 +1301,36 @@ impl eframe::App for GuiApp {
                     .default_width(LIVE_PLOT_PANEL_WIDTH)
                     .min_width(380.0)
                     .show(ctx, |ui| {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.add_space(4.0);
-                                ui.heading("スコア分布（ライブ）");
-                                let (included, excluded) = self.live_chart.counts();
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} 件（除外フラグ {} 件）",
-                                        included, excluded
-                                    ))
-                                    .small()
-                                    .weak(),
-                                );
-                                ui.add_space(6.0);
-                                // Snapshot the Copy handles first so the texture
-                                // borrow does not overlap the `&mut` borrow of the
-                                // copy-toast slot below (E0502 otherwise).
-                                let plot_tex = self.live_chart.texture().map(|t| (t.id(), t.size()));
-                                if let Some((tex_id, size)) = plot_tex {
-                                    // Scale to the panel width, preserving the figure's aspect.
-                                    let w = ui.available_width();
-                                    let aspect = size[1] as f32 / size[0] as f32;
-                                    // Images are Sense::hover() by default — without an
-                                    // explicit click sense, secondary_clicked() never fires.
-                                    let resp = ui.add(
-                                        egui::Image::new((tex_id, Vec2::new(w, w * aspect)))
-                                            .sense(egui::Sense::click()),
-                                    );
-                                    // Right-click copies the figure at native resolution:
-                                    // re-rendered from the exact stats behind the displayed
-                                    // texture (the RGBA buffer is not retained after upload).
-                                    let stats = self.live_chart.stats().cloned();
-                                    let icons = self.live_chart.icons().cloned();
-                                    copyable::copy_on_right_click(
-                                        ui,
-                                        &resp,
-                                        egui::Id::new("copy_live_plot"),
-                                        &mut self.copy_toast,
-                                        move || {
-                                            let stats = stats.ok_or_else(|| {
-                                                anyhow::anyhow!("live stats not available")
-                                            })?;
-                                            crate::analysis::charts::render_live_box_plot_rgba(
-                                                &stats,
-                                                icons.as_ref(),
-                                            )
-                                        },
-                                    );
-                                }
-                                ui.add_space(10.0);
-                                if let Some(stats) = self.live_chart.stats() {
-                                    render::render_live_stats_table(ui, stats);
-                                }
-                            });
+                        ui.add_space(4.0);
+                        ui.heading("スコア分布（ライブ）");
+                        let (included, excluded) = self.live_chart.counts();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} 件（除外フラグ {} 件）",
+                                included, excluded
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                        ui.add_space(6.0);
+                        let live = self.live_chart.texture().zip(self.live_chart.stats());
+                        let figure = render::render_live_figure(
+                            ui,
+                            live.map(|(tex, stats)| (tex.id(), tex.size_vec2(), stats)),
+                        );
+                        if let (Some(resp), Some((_, stats))) = (figure, live) {
+                            // Right-click copies the figure at native resolution:
+                            // re-rendered from the exact stats behind the displayed
+                            // texture (the RGBA buffer is not retained after upload).
+                            let icons = self.live_chart.icons();
+                            copyable::copy_on_right_click(
+                                ui,
+                                &resp,
+                                egui::Id::new("copy_live_plot"),
+                                &mut self.copy_toast,
+                                || crate::analysis::charts::render_live_box_plot_rgba(stats, icons),
+                            );
+                        }
                     });
             }
 
