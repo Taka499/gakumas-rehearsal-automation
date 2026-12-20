@@ -124,7 +124,7 @@ mod tests {
     fn text_font_draws_every_japanese_label() {
         let blank = ink("");
         let missing = ink("\u{10FFFD}"); // private use: no font has it
-        for c in "最大中央小平均回".chars() {
+        for c in "最大中央小平均".chars() {
             let drawn = ink(&c.to_string());
             assert_ne!(drawn, blank, "{c} left no ink");
             assert_ne!(drawn, missing, "{c} drew the missing-glyph shape");

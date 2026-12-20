@@ -7,7 +7,7 @@
 use super::charts::{draw_box, rgb_to_rgba, BoxStrokes, ColumnIcon, BOX_HALF_WIDTH, CAP_HALF_WIDTH};
 use super::fonts;
 use super::statistics::ColumnStats;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use plotters::coord::Shift;
 use plotters::prelude::*;
 use plotters::style::text_anchor::{HPos, Pos, VPos};
@@ -156,13 +156,9 @@ fn draw_header(
     let bold = FontStyle::Bold;
     draw_text(root, &label, (fonts::TEXT, LABEL_PX, bold), HPos::Left, (x, y))?;
 
-    let right = CARD_W as i32 - MARGIN;
-    let unit = (fonts::TEXT, NAME_PX, FontStyle::Normal);
-    draw_text(root, "回", unit, HPos::Right, (right, y))?;
-    let (unit_w, _) = unit.into_font().box_size("回").map_err(|e| anyhow!("{e}"))?;
-    let count = format_thousands(col.count as f64);
+    let count = format!("n={}", format_thousands(col.count as f64));
     let count_style = (fonts::NUMBER, COUNT_PX, FontStyle::Normal);
-    draw_text(root, &count, count_style, HPos::Right, (right - unit_w as i32 - 8, y))
+    draw_text(root, &count, count_style, HPos::Right, (CARD_W as i32 - MARGIN, y))
 }
 
 /// One `name … value` row, vertically centred on `y`.
@@ -398,12 +394,9 @@ mod tests {
         let ys = (MARGIN, bottom);
         let label = ink(&rgb, w as i32, (right + 2, 320), ys);
         assert!(label == shape_alone("S2C3", (fonts::TEXT, LABEL_PX, FontStyle::Bold)), "label");
-        let (unit_w, _) = (fonts::TEXT, NAME_PX).into_font().box_size("回").unwrap();
-        let split = CARD_W as i32 - MARGIN - unit_w as i32 - 4;
-        let count = ink(&rgb, w as i32, (330, split), ys);
-        assert!(count == shape_alone("1,234", (fonts::NUMBER, COUNT_PX, FontStyle::Normal)), "count");
-        let unit = ink(&rgb, w as i32, (split, w as i32), ys);
-        assert!(unit == shape_alone("回", (fonts::TEXT, NAME_PX, FontStyle::Normal)), "unit");
+        let count = ink(&rgb, w as i32, (330, w as i32), ys);
+        let font = (fonts::NUMBER, COUNT_PX, FontStyle::Normal);
+        assert!(count == shape_alone("n=1,234", font), "count");
     }
 
     #[test]

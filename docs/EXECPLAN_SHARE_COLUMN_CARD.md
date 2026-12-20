@@ -60,6 +60,10 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 
 ## Decision Log
 
+- Decision: the card shows the run count as `n=522`, not 「522 回」, all of it in `fonts::NUMBER`. Where an older entry or milestone text says 「回」, this one holds.
+  Rationale: user direction after trying the card in the real app (issue #11).
+  Date/Author: 2026-12-21 / user.
+
 - Decision: the figure and the table are two click areas, and the column follows from the pointer's position, instead of one click area per column laid over both.
   Rationale: an area over the figure takes its right-clicks, which must keep copying the whole figure; `a_right_click_on_a_column_is_still_the_figures` fails with such an overlay.
   Date/Author: 2026-12-20 / agent.
@@ -248,7 +252,7 @@ Manual, in the release build, with a session that has data and a `start_page.png
 1. With the live plot on, drag the window to its minimum size, then to a wide-and-short shape, then tall-and-narrow. Expected: the table's Q3 row is always visible and no scrollbar appears in the live panel; the figure shrinks instead.
 2. Table column k sits directly under box k and portrait k at every size.
 3. At rest, each portrait shows a faint copy icon at its corner. Hovering anywhere on a column (box area, portrait, its table cells) highlights the whole column top to bottom, brightens its icon, and shows a pointing-hand cursor. Moving to the next column moves the highlight.
-4. Left-clicking a column: the icon turns into a ✓ briefly and a thumbnail of the card appears with 「コピーしました」. Pasting into Paint or Discord shows the card: portrait, `S2C3`-style label, one box plot in the stage colour with 最大 / Q3 / 中央 / Q1 / 最小 and their full values beside the parts, 平均 and 「N 回」 below; no overlapping labels.
+4. Left-clicking a column: the icon turns into a ✓ briefly and a thumbnail of the card appears with 「コピーしました」. Pasting into Paint or Discord shows the card: portrait, `S2C3`-style label, one box plot in the stage colour with 最大 / Q3 / 中央 / Q1 / 最小 and their full values beside the parts, 平均 below them and `n=N` at the top right; no overlapping labels.
 5. Right-clicking the figure still copies the whole nine-column figure.
 6. A session without `start_page.png`: icons sit beside the text labels; cards render without a portrait.
 
@@ -272,13 +276,13 @@ M1 spike image (`japanese_text_spike.png`, 900 × 420, one row per candidate, 28
     MS Gothic:       最大 中央値 平均 Q1 Q3 522 回   (monospaced, bitmap-like)
     Not A Font:      Q1 Q3 522                      <- silent fallback, Japanese omitted
 
-Cards as rendered by the ignored test `analysis::card::tests::card_preview` (written to the temp directory): portrait, `S2C3` and 「522 回」 on top; the box plot on the left in the stage's colour; 最大, Q3, 中央, Q1, 最小 and 平均 with full values in one column on the right, each of the first five joined to its part by a thin line. Where four values coincide, their rows fan out from the one point.
+Cards as rendered by the ignored test `analysis::card::tests::card_preview` (written to the temp directory): portrait, `S2C3` and `n=522` on top; the box plot on the left in the stage's colour; 最大, Q3, 中央, Q1, 最小 and 平均 with full values in one column on the right, each of the first five joined to its part by a thin line. Where four values coincide, their rows fan out from the one point.
 
 CHANGELOG text for the next release:
 
     ライブ分布からアイドル1人分の成績を画像でコピーできるようになり、統計の表が常にすべて表示されるようになりました
 
-    - ライブ分布で、アイドルの列をクリックすると、その1人分の成績カード（顔アイコン、箱ひげ図、最大・Q3・中央・Q1・最小・平均、回数）が画像としてクリップボードにコピーされます。X や Discord にそのまま貼り付けられます
+    - ライブ分布で、アイドルの列をクリックすると、その1人分の成績カード（顔アイコン、箱ひげ図、最大・Q3・中央・Q1・最小・平均、回数 n）が画像としてクリップボードにコピーされます。X や Discord にそのまま貼り付けられます
     - グラフ全体のコピーは、これまでどおり右クリックです
     - ウィンドウの大きさに合わせてグラフが縮み、統計の表（Q3 の行まで）が常に表示されるようになりました。表の各列は、グラフの箱の真下にそろいます
     - グラフの文字を、見やすいフォント（LINE Seed JP、IBM Plex Sans）に変更しました
