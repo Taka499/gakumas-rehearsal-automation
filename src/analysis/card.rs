@@ -1,8 +1,8 @@
 //! The share card: one idol column as an image that explains itself to someone
 //! who has never seen the app (docs/EXECPLAN_SHARE_COLUMN_CARD.md).
 //!
-//! The portrait stands right above the column's box plot, the run count at the top
-//! right. Beside the plot are the name and full value of each part, and the average
+//! The portrait stands right above the column's box plot, between the stage (`S2`)
+//! and the run count. Beside the plot are the name and full value of each part, and the average
 //! under a rule.
 
 use super::charts::{draw_box, rgb_to_rgba, BoxStrokes, ColumnIcon, BOX_HALF_WIDTH, CAP_HALF_WIDTH};
@@ -36,6 +36,7 @@ const PLOT_CENTER_X: i32 = MARGIN + PLOT_W / 2;
 const NAME_X: i32 = 330;
 
 const LABEL_PX: u32 = 48;
+const STAGE_PX: u32 = 34;
 const COUNT_PX: u32 = 34;
 const NAME_PX: u32 = 30;
 const VALUE_PX: u32 = 36;
@@ -139,9 +140,9 @@ fn draw_column_box(
     ])
 }
 
-/// Portrait above the box plot and run count at the right, vertically centred on
-/// `y`. Only a card without a portrait names its column (`S2C3`): nothing else
-/// would say whose scores these are.
+/// Stage at the left, portrait above the box plot and run count at the right,
+/// vertically centred on `y`. A card without a portrait has the whole label
+/// (`S2C3`) in its place: nothing else would say whose scores these are.
 fn draw_header(
     root: &DrawingArea<BitMapBackend, Shift>,
     col: &ColumnStats,
@@ -153,6 +154,8 @@ fn draw_header(
         if let Some(el) = BitMapElement::with_owned_buffer(corner, (*w, *h), rgb.clone()) {
             root.draw(&el)?;
         }
+        let font = (fonts::TEXT, STAGE_PX, FontStyle::Bold);
+        draw_text(root, &format!("S{}", col.stage), font, HPos::Left, (MARGIN, y))?;
     } else {
         let label = format!("S{}C{}", col.stage, col.criterion);
         let font = (fonts::TEXT, LABEL_PX, FontStyle::Bold);
@@ -397,14 +400,17 @@ mod tests {
         let icon = portrait();
         let card = rgb(Some(&icon));
         let px = |x: i32, y: i32| card[((y * w + x) * 3) as usize..][..3].to_vec();
-        // Centred on the box, whole, and with no text beside it.
+        // Centred on the box and whole, with the stage alone to its left.
         let left = PLOT_CENTER_X - icon.0 as i32 / 2;
         let (right, bottom) = (left + icon.0 as i32, MARGIN + icon.1 as i32);
         for (x, y) in [(left, MARGIN), (right - 1, bottom - 1)] {
             assert_eq!(px(x, y), [10, 90, 200], "portrait at {x},{y}");
         }
+        let stage_font = (fonts::TEXT, STAGE_PX, FontStyle::Bold);
+        let stage = ink(&card, w, (0, left - 8), (MARGIN, bottom));
+        assert!(stage == shape_alone("S2", stage_font), "stage");
         for y in MARGIN..bottom {
-            for x in (0..left).chain(right..NAME_X) {
+            for x in (0..MARGIN - 2).chain(left - 8..left).chain(right..NAME_X) {
                 assert_eq!(px(x, y), [255; 3], "beside the portrait at {x},{y}");
             }
         }

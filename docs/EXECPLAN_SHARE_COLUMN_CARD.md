@@ -60,8 +60,8 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 
 ## Decision Log
 
-- Decision: the card has no `S2C3` title; the portrait stands centred right above the box plot, and `n=…` stays at the top right. A card without a portrait (a session without `start_page.png`) keeps the label in the portrait's place. This replaces the header of the older card-layout entry.
-  Rationale: user direction (issue #12): the portrait says whose scores these are, as it does in the figure. The label stays where there is no portrait because nothing else would say it (agent).
+- Decision: the card has no `S2C3` title; the portrait stands centred right above the box plot, with the stage alone (`S2`) at the top left and `n=…` at the top right, on one line. A card without a portrait (a session without `start_page.png`) keeps the label in the portrait's place. This replaces the header of the older card-layout entry.
+  Rationale: user direction (issue #12, the stage note added right after): the portrait says whose scores these are, as it does in the figure. The label stays where there is no portrait because nothing else would say it (agent).
   Date/Author: 2026-12-21 / user, fallback agent.
 
 - Decision: the card shows the run count as `n=522`, not 「522 回」, all of it in `fonts::NUMBER`. Where an older entry or milestone text says 「回」, this one holds.
@@ -280,7 +280,7 @@ M1 spike image (`japanese_text_spike.png`, 900 × 420, one row per candidate, 28
     MS Gothic:       最大 中央値 平均 Q1 Q3 522 回   (monospaced, bitmap-like)
     Not A Font:      Q1 Q3 522                      <- silent fallback, Japanese omitted
 
-Cards as rendered by the ignored test `analysis::card::tests::card_preview` (written to the temp directory): `n=522` at the top right; on the left the portrait (or `S2C3` where there is none) right above the box plot in the stage's colour; 最大, Q3, 中央, Q1, 最小 and 平均 with full values in one column on the right, each of the first five joined to its part by a thin line. Where four values coincide, their rows fan out from the one point.
+Cards as rendered by the ignored test `analysis::card::tests::card_preview` (written to the temp directory): `S2` at the top left and `n=522` at the top right; on the left the portrait (or `S2C3` where there is none) right above the box plot in the stage's colour; 最大, Q3, 中央, Q1, 最小 and 平均 with full values in one column on the right, each of the first five joined to its part by a thin line. Where four values coincide, their rows fan out from the one point.
 
 CHANGELOG text for the next release:
 
