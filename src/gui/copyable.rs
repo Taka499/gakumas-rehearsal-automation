@@ -71,7 +71,7 @@ pub fn copy_on_right_click(
     // Paint (or expire) the shared toast only over the image it belongs to.
     if toast.as_ref().is_some_and(|t| t.site == site) {
         let t = toast.as_ref().unwrap();
-        match fade_alpha(t.born.elapsed().as_secs_f32()) {
+        match fade_alpha(t.born.elapsed().as_secs_f32(), HOLD) {
             Some(alpha) => {
                 draw_pill(ui, response.rect.center(), t.text, t.is_error, alpha);
                 // Keep frames coming while the animation runs, even with no input.
@@ -82,21 +82,28 @@ pub fn copy_on_right_click(
     }
 }
 
-/// Opacity of the toast `elapsed` seconds after creation; `None` once expired.
-fn fade_alpha(elapsed: f32) -> Option<f32> {
+/// Opacity of a notice `elapsed` seconds after creation, when it stays fully
+/// visible for `hold` seconds; `None` once expired.
+pub(super) fn fade_alpha(elapsed: f32, hold: f32) -> Option<f32> {
     if elapsed < FADE_IN {
         Some(elapsed / FADE_IN)
-    } else if elapsed < FADE_IN + HOLD {
+    } else if elapsed < FADE_IN + hold {
         Some(1.0)
-    } else if elapsed < FADE_IN + HOLD + FADE_OUT {
-        Some(1.0 - (elapsed - FADE_IN - HOLD) / FADE_OUT)
+    } else if elapsed < FADE_IN + hold + FADE_OUT {
+        Some(1.0 - (elapsed - FADE_IN - hold) / FADE_OUT)
     } else {
         None
     }
 }
 
 /// Paint the rounded toast pill centered at `center` with the given opacity.
-fn draw_pill(ui: &egui::Ui, center: egui::Pos2, text: &str, is_error: bool, alpha: f32) {
+pub(super) fn draw_pill(
+    ui: &egui::Ui,
+    center: egui::Pos2,
+    text: &str,
+    is_error: bool,
+    alpha: f32,
+) {
     let bg = if is_error {
         Color32::from_rgb(170, 40, 40)
     } else {
@@ -120,11 +127,11 @@ mod tests {
 
     #[test]
     fn fade_alpha_envelope() {
-        assert_eq!(fade_alpha(0.0), Some(0.0)); // starts transparent
-        assert_eq!(fade_alpha(FADE_IN), Some(1.0)); // fully in
-        assert_eq!(fade_alpha(FADE_IN + HOLD * 0.5), Some(1.0)); // holds
-        let mid_out = fade_alpha(FADE_IN + HOLD + FADE_OUT * 0.5).unwrap();
+        assert_eq!(fade_alpha(0.0, HOLD), Some(0.0)); // starts transparent
+        assert_eq!(fade_alpha(FADE_IN, HOLD), Some(1.0)); // fully in
+        assert_eq!(fade_alpha(FADE_IN + HOLD * 0.5, HOLD), Some(1.0)); // holds
+        let mid_out = fade_alpha(FADE_IN + HOLD + FADE_OUT * 0.5, HOLD).unwrap();
         assert!(mid_out > 0.4 && mid_out < 0.6); // fading out
-        assert_eq!(fade_alpha(FADE_IN + HOLD + FADE_OUT + 0.01), None); // expired
+        assert_eq!(fade_alpha(FADE_IN + HOLD + FADE_OUT + 0.01, HOLD), None); // expired
     }
 }

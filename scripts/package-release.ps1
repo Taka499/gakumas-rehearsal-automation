@@ -92,6 +92,12 @@ if (Test-Path $guideSrc) {
     Write-Host "No guide folder found" -ForegroundColor Gray
 }
 
+# Licences of the fonts embedded in the executable (the OFL requires shipping them)
+$fontsDst = Join-Path $resourcesDst "fonts"
+New-Item -ItemType Directory -Path $fontsDst -Force | Out-Null
+Copy-Item -Path "resources/fonts/*-OFL.txt" -Destination $fontsDst
+Write-Host "Copied font licences to resources/fonts/" -ForegroundColor Green
+
 Write-Host ""
 Write-Host "=== Release Package Complete ===" -ForegroundColor Cyan
 Write-Host "Location: $releaseDir" -ForegroundColor White
