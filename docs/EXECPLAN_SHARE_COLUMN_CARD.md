@@ -2,7 +2,7 @@
 
 This ExecPlan is a living document. The sections `Progress`, `Surprises & Discoveries`, `Decision Log`, and `Outcomes & Retrospective` must be kept up to date as work proceeds.
 
-This document must be maintained in accordance with `docs/PLANS.md` (repository root).
+This document must be maintained in accordance with `docs/PLANS.md` (repository root). Its task is issue #6 on the project's GitHub board.
 
 
 ## Purpose / Big Picture
