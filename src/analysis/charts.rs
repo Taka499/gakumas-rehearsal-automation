@@ -9,6 +9,7 @@ use super::fonts;
 use super::statistics::ColumnStats;
 use anyhow::{Context, Result};
 use plotters::prelude::*;
+use plotters::style::text_anchor::{HPos, Pos, VPos};
 use std::path::Path;
 
 /// Minimum bucket size for histogram distribution.
@@ -615,44 +616,90 @@ fn label_strip_height(icons: Option<&ColumnIcons>, text_only: u32, text_px: u32)
     }
 }
 
+/// Width of both nine-box canvases, and the plotters margins around their
+/// plotting area (the rectangle data coordinates map onto).
+const NINE_BOX_W: u32 = 1200;
+const NINE_BOX_MARGIN: u32 = 20;
+const NINE_BOX_Y_LABELS: u32 = 80;
+
+/// Horizontal extent `(left, right)` of column `k` (0 = S1C1 … 8 = S3C3) on a
+/// nine-box canvas, in canvas pixels. The one source for where a column is:
+/// boxes, portraits, labels and the GUI's hit-testing all follow it.
+pub fn column_x_range(k: usize) -> (f32, f32) {
+    let left = (NINE_BOX_MARGIN + NINE_BOX_Y_LABELS) as f32;
+    let col_w = ((NINE_BOX_W - NINE_BOX_MARGIN) as f32 - left) / 9.0;
+    (left + k as f32 * col_w, left + (k + 1) as f32 * col_w)
+}
+
+/// Centre of column `k`, where its box is drawn.
+fn column_center_x(k: usize) -> i32 {
+    let (left, right) = column_x_range(k);
+    ((left + right) / 2.0).round() as i32
+}
+
+/// Where the live figure's parts sit, in canvas pixels, so the GUI can place
+/// overlays on them. Built from the same values the renderer draws with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveFigureGeometry {
+    pub width: u32,
+    pub height: u32,
+    /// `(x, y, w, h)` of each portrait; `None` when the figure has text labels only.
+    pub portraits: Option<[(i32, i32, u32, u32); 9]>,
+}
+
+pub fn live_figure_geometry(icons: Option<&ColumnIcons>) -> LiveFigureGeometry {
+    let strip_h = label_strip_height(icons, LIVE_PLOT_H - LIVE_PLOT_SPLIT_Y, LIVE_ICON_TEXT_PX);
+    LiveFigureGeometry {
+        width: NINE_BOX_W,
+        height: LIVE_PLOT_SPLIT_Y + strip_h,
+        portraits: icons.map(|ic| {
+            std::array::from_fn(|k| {
+                let (w, h, _) = &ic.0[k];
+                (portrait_x(k, *w), LIVE_PLOT_SPLIT_Y as i32 + ICON_STRIP_PAD, *w, *h)
+            })
+        }),
+    }
+}
+
+/// Left edge of a `w`-wide portrait centred under column `k`'s box.
+fn portrait_x(k: usize, w: u32) -> i32 {
+    column_center_x(k) - w as i32 / 2
+}
+
 /// Draws the nine column labels into `lower` (its local origin is its top-left),
 /// centred under each box. With `icons`, each portrait is drawn first and the
 /// `S1C1` text follows beneath in `text_px` size; without, only the text is drawn
-/// in `text_only_px` at `text_only_y` (today's layout, kept pixel-identical).
+/// in `text_only_px` at `text_only_y`.
 fn draw_column_labels<DB: DrawingBackend>(
     lower: &DrawingArea<DB, plotters::coord::Shift>,
     icons: Option<&ColumnIcons>,
-    chart_left: i32,
-    chart_width: i32,
     text_only_px: u32,
     text_only_style: FontStyle,
     text_only_y: i32,
-    text_only_dx: i32,
     text_px: u32,
 ) -> Result<()>
 where
     DB::ErrorType: 'static,
 {
     let labels = ["S1C1", "S1C2", "S1C3", "S2C1", "S2C2", "S2C3", "S3C1", "S3C2", "S3C3"];
-    let box_width = chart_width as f64 / 9.0;
+    let centered = Pos::new(HPos::Center, VPos::Top);
     for (idx, label) in labels.iter().enumerate() {
-        let center_x = chart_left + (idx as i32 * chart_width / 9) + (box_width as i32 / 2);
+        let center_x = column_center_x(idx);
         match icons {
             None => {
                 let font = (fonts::TEXT, text_only_px, text_only_style).into_font();
                 lower
                     .draw_text(
                         label,
-                        &font.color(&BLACK),
-                        (center_x + text_only_dx, text_only_y + fonts::drop_px(fonts::TEXT, text_only_px)),
+                        &font.color(&BLACK).pos(centered),
+                        (center_x, text_only_y + fonts::drop_px(fonts::TEXT, text_only_px)),
                     )
                     .map_err(|e| anyhow::anyhow!("label draw failed: {}", e))?;
             }
             Some(ic) => {
                 let (w, h, rgb) = &ic.0[idx];
-                let x = center_x - (*w as i32) / 2;
                 if let Some(el) = BitMapElement::with_owned_buffer(
-                    (x, ICON_STRIP_PAD),
+                    (portrait_x(idx, *w), ICON_STRIP_PAD),
                     (*w, *h),
                     rgb.clone(),
                 ) {
@@ -660,14 +707,12 @@ where
                         .draw(&el)
                         .map_err(|e| anyhow::anyhow!("icon draw failed: {}", e))?;
                 }
-                // ~0.55em per glyph for a 4-char bold label; centre under the icon.
-                let text_dx = -((text_px as f32 * 4.0 * 0.55 / 2.0) as i32);
                 let text_y = ICON_STRIP_PAD * 2
                     + ic.max_height() as i32
                     + fonts::drop_px(fonts::TEXT, text_px);
                 let font = (fonts::TEXT, text_px, FontStyle::Bold).into_font();
                 lower
-                    .draw_text(label, &font.color(&BLACK), (center_x + text_dx, text_y))
+                    .draw_text(label, &font.color(&BLACK).pos(centered), (center_x, text_y))
                     .map_err(|e| anyhow::anyhow!("label draw failed: {}", e))?;
             }
         }
@@ -687,7 +732,7 @@ pub fn generate_combined_box_plot(
     fonts::register()?;
     // 650 px of chart + a label strip (50 px text-only; taller with portraits).
     let strip_h = label_strip_height(icons, 50, COMBINED_ICON_TEXT_PX);
-    let root = BitMapBackend::new(output_path, (1200, 650 + strip_h)).into_drawing_area();
+    let root = BitMapBackend::new(output_path, (NINE_BOX_W, 650 + strip_h)).into_drawing_area();
     root.fill(&WHITE)
         .context("Failed to fill chart background")?;
 
@@ -716,9 +761,9 @@ pub fn generate_combined_box_plot(
 
     let mut chart = ChartBuilder::on(&upper)
         .caption(&title, (fonts::TEXT, 24))
-        .margin(20)
+        .margin(NINE_BOX_MARGIN)
         .x_label_area_size(10)
-        .y_label_area_size(80)
+        .y_label_area_size(NINE_BOX_Y_LABELS)
         .build_cartesian_2d(0.0f64..9.0f64, y_min..y_max)
         .context("Failed to build combined box plot")?;
 
@@ -735,11 +780,7 @@ pub fn generate_combined_box_plot(
         .context("Failed to draw mesh")?;
 
     // Column labels (portrait + text when a start page exists, else text only).
-    let chart_left = 80; // Match y_label_area_size
-    let chart_width = 1200 - chart_left - 20; // Total width minus margins
-    draw_column_labels(
-        &lower, icons, chart_left, chart_width, 16, FontStyle::Normal, 5, -15, COMBINED_ICON_TEXT_PX,
-    )?;
+    draw_column_labels(&lower, icons, 16, FontStyle::Normal, 5, COMBINED_ICON_TEXT_PX)?;
 
     draw_nine_boxes(
         &mut chart,
@@ -758,7 +799,6 @@ pub fn generate_combined_box_plot(
 /// Canvas dimensions for the live in-run distribution figure. The figure shows only
 /// the nine box plots (no per-column statistics text — those are rendered as a live
 /// table in the GUI instead), so it is shorter than the on-disk combined plot.
-const LIVE_PLOT_W: u32 = 1200;
 const LIVE_PLOT_H: u32 = 620;
 /// Y of the split between the box-plot area and the column-label strip.
 const LIVE_PLOT_SPLIT_Y: u32 = 550;
@@ -784,14 +824,13 @@ pub fn render_live_box_plot_rgba(
 ) -> Result<(u32, u32, Vec<u8>)> {
     fonts::register()?;
     // Text-only keeps today's 620 px canvas; with portraits the label strip grows.
-    let strip_h = label_strip_height(icons, LIVE_PLOT_H - LIVE_PLOT_SPLIT_Y, LIVE_ICON_TEXT_PX);
-    let plot_h = LIVE_PLOT_SPLIT_Y + strip_h;
+    let plot_h = live_figure_geometry(icons).height;
     // plotters BitMapBackend writes RGB (3 bytes/pixel) into this buffer.
-    let mut rgb = vec![0u8; (LIVE_PLOT_W * plot_h * 3) as usize];
+    let mut rgb = vec![0u8; (NINE_BOX_W * plot_h * 3) as usize];
 
     {
         let root =
-            BitMapBackend::with_buffer(&mut rgb, (LIVE_PLOT_W, plot_h)).into_drawing_area();
+            BitMapBackend::with_buffer(&mut rgb, (NINE_BOX_W, plot_h)).into_drawing_area();
         root.fill(&WHITE)
             .context("Failed to fill live chart background")?;
 
@@ -805,9 +844,9 @@ pub fn render_live_box_plot_rgba(
         let (upper, lower) = root.split_vertically(LIVE_PLOT_SPLIT_Y);
 
         let mut chart = ChartBuilder::on(&upper)
-            .margin(20)
+            .margin(NINE_BOX_MARGIN)
             .x_label_area_size(10)
-            .y_label_area_size(80)
+            .y_label_area_size(NINE_BOX_Y_LABELS)
             .build_cartesian_2d(0.0f64..9.0f64, y_min..y_max)
             .context("Failed to build live box plot")?;
 
@@ -832,9 +871,6 @@ pub fn render_live_box_plot_rgba(
             .draw()
             .context("Failed to draw live mesh")?;
 
-        let chart_left = 80i32; // Match y_label_area_size
-        let chart_width = LIVE_PLOT_W as i32 - chart_left - 20; // Total width minus margins
-
         draw_nine_boxes(
             &mut chart,
             stats,
@@ -846,24 +882,22 @@ pub fn render_live_box_plot_rgba(
         )?;
 
         // Column labels in the lower strip, centered under each box: portrait +
-        // small text when a start page exists, else the bold 28 px text alone
-        // (offset -38 ≈ half its width). The lower area's local origin (0,0) is
-        // its top-left; the box area sits above it.
-        draw_column_labels(
-            &lower, icons, chart_left, chart_width, 28, FontStyle::Bold, 12, -38, LIVE_ICON_TEXT_PX,
-        )?;
+        // small text when a start page exists, else the bold 28 px text alone.
+        // The lower area's local origin (0,0) is its top-left; the box area sits
+        // above it.
+        draw_column_labels(&lower, icons, 28, FontStyle::Bold, 12, LIVE_ICON_TEXT_PX)?;
 
         root.present().context("Failed to render live box plot")?;
     }
 
     // plotters wrote RGB; egui wants RGBA. Expand with opaque alpha.
-    let mut rgba = Vec::with_capacity((LIVE_PLOT_W * plot_h * 4) as usize);
+    let mut rgba = Vec::with_capacity((NINE_BOX_W * plot_h * 4) as usize);
     for px in rgb.chunks_exact(3) {
         rgba.extend_from_slice(px);
         rgba.push(255);
     }
 
-    Ok((LIVE_PLOT_W, plot_h, rgba))
+    Ok((NINE_BOX_W, plot_h, rgba))
 }
 
 #[cfg(test)]
@@ -886,7 +920,7 @@ mod tests {
     fn render_live_box_plot_returns_rgba_buffer() {
         let stats = DataSetStats::from_score_rows(&sample_rows());
         let (w, h, rgba) = render_live_box_plot_rgba(&stats, None).unwrap();
-        assert_eq!(w, LIVE_PLOT_W);
+        assert_eq!(w, NINE_BOX_W);
         assert_eq!(h, LIVE_PLOT_H);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         // Every 4th byte is the opaque alpha we appended.
@@ -918,17 +952,69 @@ mod tests {
         let stats = DataSetStats::from_score_rows(&sample_rows());
         let icons = fake_icons();
         let (w, h, rgba) = render_live_box_plot_rgba(&stats, Some(&icons)).unwrap();
-        assert_eq!(w, LIVE_PLOT_W);
+        assert_eq!(w, NINE_BOX_W);
         assert!(h > LIVE_PLOT_H, "strip must grow to fit {}px icons", icons.max_height());
         assert_eq!(rgba.len(), (w * h * 4) as usize);
-        // The first column's icon sits in the strip, centred under box 0; sample
-        // a pixel inside it and expect the icon's solid colour (not white).
-        let chart_left = 80i32;
-        let chart_width = LIVE_PLOT_W as i32 - chart_left - 20;
-        let cx = chart_left + (chart_width / 9) / 2;
-        let y = LIVE_PLOT_SPLIT_Y as i32 + ICON_STRIP_PAD + 40;
-        let idx = ((y as u32 * w + cx as u32) * 4) as usize;
-        assert_eq!(&rgba[idx..idx + 3], &[0, 90, 200], "icon 0 colour at its centre");
+        // Every portrait is painted exactly where the geometry says, edge to
+        // edge, and the geometry centres it on its column.
+        let px = |x: i32, y: i32| {
+            let i = ((y as u32 * w + x as u32) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2]]
+        };
+        let geometry = live_figure_geometry(Some(&icons));
+        assert_eq!((geometry.width, geometry.height), (w, h));
+        for (k, (x, y, pw, ph)) in geometry.portraits.unwrap().into_iter().enumerate() {
+            let colour = [(k * 25) as u8, 90, (200 - k * 20) as u8];
+            let (right, mid) = (x + pw as i32, y + ph as i32 / 2);
+            assert_eq!(px(x, mid), colour, "portrait {k} left edge");
+            assert_eq!(px(right - 1, mid), colour, "portrait {k} right edge");
+            assert_eq!(px(x - 1, mid), [255; 3], "left of portrait {k}");
+            assert_eq!(px(right, mid), [255; 3], "right of portrait {k}");
+            let (l, r) = column_x_range(k);
+            assert!(((x + right) as f32 - (l + r)).abs() <= 2.0, "portrait {k} off centre");
+        }
+    }
+
+    #[test]
+    fn column_ranges_tile_the_plotting_area_plotters_uses() {
+        let mut rgb = vec![0u8; (NINE_BOX_W * LIVE_PLOT_SPLIT_Y * 3) as usize];
+        let root = BitMapBackend::with_buffer(&mut rgb, (NINE_BOX_W, LIVE_PLOT_SPLIT_Y))
+            .into_drawing_area();
+        let chart = ChartBuilder::on(&root)
+            .margin(NINE_BOX_MARGIN)
+            .x_label_area_size(10)
+            .y_label_area_size(NINE_BOX_Y_LABELS)
+            .build_cartesian_2d(0.0f64..9.0f64, 0.0f64..1.0f64)
+            .unwrap();
+        let (xs, _) = chart.plotting_area().get_pixel_range();
+        assert_eq!(column_x_range(0).0, xs.start as f32);
+        assert_eq!(column_x_range(8).1, xs.end as f32);
+        for k in 0..8 {
+            assert!((column_x_range(k).1 - column_x_range(k + 1).0).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn boxes_are_drawn_at_their_column_centres() {
+        // The median line spans the box, so its midpoint is the box's centre.
+        let stats = DataSetStats::from_score_rows(&sample_rows());
+        let (w, _, rgba) = render_live_box_plot_rgba(&stats, None).unwrap();
+        for k in 0..9 {
+            let (l, r) = column_x_range(k);
+            let median_row = (0..LIVE_PLOT_SPLIT_Y)
+                .map(|y| {
+                    (l as u32..r as u32)
+                        .filter(|x| {
+                            let i = ((y * w + x) * 4) as usize;
+                            rgba[i..i + 3] == [MEDIAN_COLOR.0, MEDIAN_COLOR.1, MEDIAN_COLOR.2]
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .max_by_key(Vec::len)
+                .unwrap();
+            let mid = (median_row[0] + median_row[median_row.len() - 1]) as f32 / 2.0;
+            assert!((mid - (l + r) / 2.0).abs() <= 1.5, "box {k}: {mid} vs {}", (l + r) / 2.0);
+        }
     }
 
     // Eyeball preview: writes the live figure to temp/live_box_plot_preview.png.
