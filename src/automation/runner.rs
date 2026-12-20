@@ -354,6 +354,10 @@ fn start_automation_inner(
     thread::Builder::new().name("automation".into()).spawn(move || {
         // Reconstruct HWND from raw pointer value
         let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void);
+        // Keep one capture session open for the whole series and release it
+        // when the thread ends, however it ends
+        // (docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md).
+        let _capture_session = crate::capture::hold_capture_session();
         run_automation_loop(
             hwnd, config, iterations, start_iteration, screenshot_dir, csv_path, prior_total,
         );

@@ -9,7 +9,7 @@ When writing complex features or significant refactors, use an ExecPlan (as desc
 When working on execution plans (ExecPlans), always read the full plan document completely before beginning any implementation or summarization. Confirm understanding by listing all milestones/phases before proceeding.
 
 Active ExecPlans (keep their `Progress` sections current; each is self-contained):
-- (none)
+(none)
 
 Completed ExecPlans (immutable history — one line each; full context, decisions, and evidence live in the plan file, durable rules in the ADRs and module notes below):
 - `docs/EXECPLAN_RESUME_AUTOMATION.md` — resume an interrupted automation run into its session folder (committed d968a4a; acceptance passed).
@@ -33,6 +33,7 @@ Completed ExecPlans (immutable history — one line each; full context, decision
 - `docs/EXECPLAN_CHANGELOG_AND_JP_NOTES.md` — bilingual embedded `CHANGELOG.md` + in-app 更新履歴 window + Japanese update-hint convention + flagged-only review default (shipped v0.10.0, first CHANGELOG-first release; drafting rules in the release skill + CHANGELOG header comment).
 - `docs/EXECPLAN_CUSTOM_OCR_MODEL.md` — Tesseract replaced by two project-trained CRNNs (score row + stage total, `tract-onnx`, training in `ml/ocr_model/`), dev-mode label-override apply, `legacy_tray` flag, dev-mode `logs/perf_monitor.csv`, and M8's capture-device reuse (accepted 2026-11-27: replay 0 flagged / 0 silently wrong on 6,182 rows; model-only 500-rehearsal single-instance run all `ok`, flat checks and captures; per `docs/adr/0016`; CHANGELOG text drafted in the plan for the next release).
 - `docs/EXECPLAN_SETTINGS_TAB_TIMING.md` — 実行 / 設定 tab strip; 設定 edits `loading_timeout_ms`/`result_timeout_ms`/`capture_delay_ms`/`max_click_retries` with explicit save into `config.json` (`RwLock` config global), plus typed `WaitTimeout` → Japanese status pointing at the tab (feedback `tia-tools/feedback#7`; user-accepted 2026-09-24; no ADRs).
+- `docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` — one borderless WGC capture session per series instead of one per capture (`CaptureSessionHold`; freshness rule in `capture/freshness.rs`, never a pre-request frame per its D4), plus developer-mode hot-thread stack sampling (`hot_stack.rs`); offline the per-session growth is gone (17 → 60 ms over 60,000 captures vs flat ~15 ms); accepted 2026-12-18 on a 522-rehearsal run (captures ~17 ms, polls 0.13 s, all rows `ok`); the remaining in-app slowdown on the developer's machine is a third-party hook (see Windows API Notes); no ADRs.
 
 ## Durable Decisions (ADRs)
 
@@ -105,7 +106,7 @@ Multi-module Rust application with these key components:
 Key technical details:
 - **Window Discovery**: `EnumWindows` + `QueryFullProcessImageNameW` to find target process
 - **Screen Capture**: Windows Graphics Capture (WGC) API via `IGraphicsCaptureItemInterop::CreateForWindow`
-- **GPU Pipeline**: one cached D3D11 device + context + capture item per window (`capture/screenshot.rs::RESOURCES`, behind a mutex that also serializes captures); each capture opens its own frame pool + session so the frame is current, copies it to a staging texture and maps it for CPU read (~17 ms). Recreating the device per capture cost ~170 ms and slowed captures steadily inside the app (per `docs/EXECPLAN_CUSTOM_OCR_MODEL.md` M8); any capture error drops the cache and retries once with fresh objects
+- **GPU Pipeline**: one cached D3D11 device + context + capture item + frame pool + capture session per window (`capture/screenshot.rs::RESOURCES`, behind a mutex that also serializes captures). The session stays open while a `CaptureSessionHold` exists (`capture::hold_capture_session()`; the automation thread holds one for its whole series) and is released after each capture otherwise (screenshot hotkey, calibration tools). A `FrameArrived` handler keeps only the newest frame; a capture waits for a frame delivered at or after its request (`capture/freshness.rs`; never a frame from before the request: none newer within 200 ms → the session is reopened, whose frames all postdate the request; none at all within 5 s → `FrameTimeout`; a resize also reopens it — per the plan's D4), copies it to a staging texture and maps it for CPU read (~15 ms). The session is borderless (`SetIsBorderRequired(false)`). Opening a session per capture slowed captures 17 → 60 ms and grew memory over 60,000 captures (per `docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md`); any capture error other than a frame timeout drops the cache and retries once with fresh objects
 - **OCR Pipeline**: per stage, crop the score row (`score_regions`, 28 px high) and stage total (`total_regions`, 44 px high) → integer-luma grayscale at native height, width cut on the right to 720 / 288 px (never resampled or padded) → CTC models → greedy decode → `reconcile.rs` checks `c1 + c2 + c3 + floor(max / 5) == total` and repairs or flags. The crop regions are part of the models' input contract: moving them needs retraining, not just a config edit. `/debug-ocr` shows the exact model inputs
 - **Session folders**: Each automation series writes to `output/YYYYMMDD_HHMMSS/` holding `screenshots/`, `results.csv`, `session.log`, `charts/`, `run-meta.json`, and `start_page.png` (the lineup baseline + portrait source, per `docs/EXECPLAN_LINEUP_ICONS.md`; absent in sessions predating it). `run-meta.json` (written by `session_meta.rs`) records `total`/`completed`/`status`/`dismissed` so an interrupted series can resume into the same folder; `completed` is authoritatively recomputed from the screenshot count (crash-proof), not trusted from the file. `dismissed: true` (set via `dismiss_session`) hides a session from the resume picker without deleting its data
 
@@ -118,7 +119,7 @@ Key technical details:
 - `HOTKEY_CLICK_TEST` (2): Ctrl+Shift+F9 - PostMessage click test
 - `HOTKEY_SENDINPUT_TEST` (3): Ctrl+Shift+F10 - SendInput click test
 - Output: `screenshots/gakumas_YYYYMMDD_HHMMSS.png`
-- Developer-mode performance record: `logs/perf_monitor.csv` (`src/perf_monitor.rs`, one line per 10 s: system/app CPU and memory, DWM CPU (PDH counter) and flush latency, top processes; a file with an older header is set aside at launch; `PERF:` warnings in the active log when the compositor stalls; per `docs/EXECPLAN_CUSTOM_OCR_MODEL.md` D22)
+- Developer-mode performance record: `logs/perf_monitor.csv` (`src/perf_monitor.rs`, one line per 10 s: system/app CPU and memory, DWM CPU (PDH counter) and flush latency, top processes, and — when an app thread runs above 50 % of a core — 20 call-stack samples of it folded into `hot_stacks` (`src/hot_stack.rs`; per `docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` M3); a file with an older header is set aside at launch; `PERF:` warnings in the active log when the compositor stalls; per `docs/EXECPLAN_CUSTOM_OCR_MODEL.md` D22)
 - Log: `logs/gakumas_screenshot.log` — central log for app-level/idle events only; while a session log is active, `log()` writes there exclusively (no duplication into the central log). Rotated at launch when >5 MB, keeping one `.log.1` generation
 - Reference images: `resources/template/rehearsal/*.png`
 
@@ -129,6 +130,7 @@ Key technical details:
 - `windows` crate v0.58 feature flags must match APIs used (see Cargo.toml)
 - `SendInput` with `SetForegroundWindow` is required for game input (PostMessage is ignored)
 - Must run as Administrator if game runs elevated (UIPI restriction)
+- Third-party hooks in the app process (per `docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` Surprises 2026-12-17): on the developer's machine Teruten's `T_Prevent64.dll` (with `TDCommonLib64.dll`/`TDepend64.exe` in `C:\Windows\SysWOW64`, from company remote-desktop security software) intercepts `Direct3D11CaptureFramePool::TryGetNextFrame` inside our process and grows expensive after ~400–560 rehearsals — a thread-pool thread at ~96 % of a core, captures slowing 18 → 100+ ms, the game's loading slowing too; a fresh process is fast again. Before chasing an in-app-only slowdown in our code, read `hot_stacks` in `logs/perf_monitor.csv` (developer mode). Frames in our stripped release exe show as `gakumas-rehearsal-automation.exe+0xRVA`; decode the call before the return address to name the method.
 - egui render fns: matching on `state.status` (or iterating `state.resumable_sessions`) while mutating sibling `GuiState` fields trips `E0502`. Clone the status (`let status = state.status.clone();`) or snapshot the list into an owned `Vec` first, then mutate freely
 
 ## Design Constraints

@@ -64,11 +64,18 @@ pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
 pub const FLUSH_WARN_MS: f64 = 100.0;
 /// Number of `DwmFlush` calls per sample.
 const FLUSH_PROBES: usize = 5;
+/// A thread of the app busier than this (percent of one core) has its call
+/// stack sampled ([`crate::hot_stack`]); the M3 investigation's busy thread ran
+/// at ~96 %.
+const HOT_THREAD_PCT: f64 = 50.0;
+/// Stack samples per perf sample, and the gap between them.
+const STACK_SAMPLES: usize = 20;
+const STACK_GAP: Duration = Duration::from_millis(10);
 
 /// The CSV header (one line per sample).
 pub const HEADER: &str = "timestamp,automation_running,iteration,sys_cpu_pct,mem_load_pct,avail_mb,commit_used_mb,commit_limit_mb,\
 app_cpu_pct,app_private_mb,app_ws_mb,app_handles,app_gdi,app_user,dwm_cpu_pct,\
-dwm_flush_ms_median,dwm_flush_ms_max,top1,top2,top3,app_threads,captures,capture_ms_avg,cap_setup_ms,cap_session_ms,cap_frame_ms,cap_copy_ms,cap_close_ms";
+dwm_flush_ms_median,dwm_flush_ms_max,top1,top2,top3,app_threads,captures,capture_ms_avg,cap_setup_ms,cap_session_ms,cap_frame_ms,cap_copy_ms,cap_close_ms,hot_stacks";
 
 /// One sample, already reduced to display units.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -99,6 +106,10 @@ pub struct Sample {
     pub capture_ms_avg: f64,
     /// Mean milliseconds per capture for each phase: setup, session, frame, copy, close.
     pub capture_phase_ms: [f64; 5],
+    /// When an app thread ran above [`HOT_THREAD_PCT`]: `name:tid:pct` then its
+    /// most frequent call stacks (`count×frame<caller<…`, see
+    /// [`crate::hot_stack::fold_stacks`]); empty otherwise.
+    pub hot_stacks: String,
 }
 
 /// CPU share of the whole machine: `busy` 100-ns units over `wall` 100-ns
@@ -145,12 +156,12 @@ pub fn format_threads(mut usage: Vec<(String, u32, f64)>, n: usize) -> String {
 pub fn format_line(s: &Sample) -> String {
     let top = |i: usize| s.top.get(i).cloned().unwrap_or_default();
     format!(
-        "{},{},{},{:.1},{},{},{},{},{:.1},{},{},{},{},{},{:.1},{:.1},{:.1},{},{},{},{},{},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}",
+        "{},{},{},{:.1},{},{},{},{},{:.1},{},{},{},{},{},{:.1},{:.1},{:.1},{},{},{},{},{},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{}",
         s.timestamp, s.automation_running as u8, s.iteration, s.sys_cpu_pct, s.mem_load_pct, s.avail_mb,
         s.commit_used_mb, s.commit_limit_mb, s.app_cpu_pct, s.app_private_mb, s.app_ws_mb, s.app_handles,
         s.app_gdi, s.app_user, s.dwm_cpu_pct, s.flush_ms_median, s.flush_ms_max,
         top(0), top(1), top(2), s.app_threads, s.captures, s.capture_ms_avg,
-        s.capture_phase_ms[0], s.capture_phase_ms[1], s.capture_phase_ms[2], s.capture_phase_ms[3], s.capture_phase_ms[4],
+        s.capture_phase_ms[0], s.capture_phase_ms[1], s.capture_phase_ms[2], s.capture_phase_ms[3], s.capture_phase_ms[4], s.hot_stacks,
     )
 }
 
@@ -382,6 +393,7 @@ impl Sampler {
             })
             .collect();
         self.last_threads = threads;
+        let hot_stacks = Self::hot_stacks(&thread_usage);
         let cap = crate::capture::screenshot::take_capture_stats();
         let per_capture_ms = |micros: u64| if cap.count == 0 { 0.0 } else { micros as f64 / cap.count as f64 / 1000.0 };
         let captures = cap.count;
@@ -411,7 +423,31 @@ impl Sampler {
             captures,
             capture_ms_avg,
             capture_phase_ms,
+            hot_stacks,
         }
+    }
+
+    /// Call stacks of the busiest app thread (not this monitor's own) when it
+    /// ran above [`HOT_THREAD_PCT`] over the last interval.
+    fn hot_stacks(usage: &[(String, u32, f64)]) -> String {
+        let me = unsafe { GetCurrentThreadId() };
+        let Some((name, tid, pct)) = usage
+            .iter()
+            .filter(|(_, tid, pct)| *tid != me && *pct >= HOT_THREAD_PCT)
+            .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+        else {
+            return String::new();
+        };
+        let mut stacks = Vec::new();
+        for _ in 0..STACK_SAMPLES {
+            if let Some(frames) = crate::hot_stack::sample_stack(*tid) {
+                stacks.push(
+                    frames.iter().take_while(|&&f| f != 0).map(|&f| crate::hot_stack::describe(f)).collect::<Vec<_>>(),
+                );
+            }
+            std::thread::sleep(STACK_GAP);
+        }
+        format!("{}:{tid}:{pct:.1} {}", crate::hot_stack::csv_safe(name), crate::hot_stack::fold_stacks(&stacks, 3))
     }
 }
 
@@ -516,7 +552,11 @@ mod tests {
         let s = Sample { timestamp: "t".into(), top: vec!["x:1:2.0".into()], ..Default::default() };
         let line = format_line(&s);
         assert_eq!(line.split(',').count(), HEADER.split(',').count());
-        assert!(line.ends_with(",x:1:2.0,,,,0,0.0,0.0,0.0,0.0,0.0,0.0"));
+        assert!(line.ends_with(",x:1:2.0,,,,0,0.0,0.0,0.0,0.0,0.0,0.0,"));
+        let hot = Sample { hot_stacks: "unnamed:7:96.0 3×a.dll+0x10<b.dll+0x20 ; 1×c.dll+0x30".into(), ..s };
+        let line = format_line(&hot);
+        assert_eq!(line.split(',').count(), HEADER.split(',').count());
+        assert!(line.ends_with(",unnamed:7:96.0 3×a.dll+0x10<b.dll+0x20 ; 1×c.dll+0x30"));
     }
 
     #[test]

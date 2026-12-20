@@ -2,17 +2,24 @@
 //!
 //! All capture variants (full client area to file, full client area to buffer,
 //! arbitrary sub-region to buffer) share one D3D11 pipeline: `capture_and_crop`.
+//! It takes frames from one long-lived capture session per window
+//! (`docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md`): opening a new session for every
+//! capture got steadily slower and kept memory the more sessions a process had
+//! opened (17 → 60 ms and 73 → 212 MB over 60,000 captures).
 
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use image::{ImageBuffer, Rgba};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -21,9 +28,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
+use super::freshness::{freshness, Freshness};
 use super::window::{find_gakumas_window, get_client_area_info};
 
 /// A rectangle to extract from the captured frame, in full-window coordinates
@@ -115,13 +124,27 @@ pub fn capture_gakumas_to_buffer(hwnd: HWND) -> Result<ImageBuffer<Rgba<u8>, Vec
 }
 
 /// Capture phases timed for the developer-mode performance monitor
-/// ([`take_capture_stats`]): reusable-object setup (non-zero only when the
-/// device/item cache is rebuilt), frame pool + session start, waiting for the
-/// first frame (including a timed-out wait), copy/map/crop/unmap, and close.
+/// ([`take_capture_stats`]), in `perf_monitor.csv` column order: setup (creating
+/// the device and capture item; non-zero only when the cache is rebuilt), session
+/// (creating and starting the frame pool and session; likewise only on rebuild),
+/// frame (waiting for a frame at or after the request, including a timed-out
+/// wait), copy (copy/map/crop/unmap), and close (releasing the session when no
+/// series holds it).
 const PHASES: usize = 5;
 
-/// How long a capture waits for its session's first frame.
-const FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a capture waits when the session has delivered no frame at all.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a capture waits for a frame delivered at or after its request
+/// before giving up on the session and opening a new one (D4). The game
+/// delivers ~60 frames per second even on static screens, so a request
+/// normally gets one within ~16 ms; 60,000 probe requests never waited 100 ms
+/// (`docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` M1).
+const FRESH_LIMIT: Duration = Duration::from_millis(200);
+
+/// Frame-pool buffers: one held as "newest" by the frame-arrived handler, one free
+/// for Windows to fill.
+const POOL_BUFFERS: i32 = 2;
 
 /// Captures and timing since the previous [`take_capture_stats`] call.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -135,8 +158,8 @@ pub struct CaptureStats {
 /// Statistics accumulated since the last [`take_capture_stats`]. One mutex for
 /// the whole record, so a capture's count, total and phases are published and
 /// taken together (separate atomics let a sample split one capture's numbers).
-static STATS: std::sync::Mutex<CaptureStats> =
-    std::sync::Mutex::new(CaptureStats { count: 0, total_micros: 0, phase_micros: [0; PHASES] });
+static STATS: Mutex<CaptureStats> =
+    Mutex::new(CaptureStats { count: 0, total_micros: 0, phase_micros: [0; PHASES] });
 
 /// Returns and resets the capture statistics (developer-mode performance monitor).
 pub fn take_capture_stats() -> CaptureStats {
@@ -149,13 +172,15 @@ pub fn take_capture_stats() -> CaptureStats {
 struct PhaseTimes([u64; PHASES]);
 
 impl PhaseTimes {
-    fn add(&mut self, i: usize, since: std::time::Instant) {
+    fn add(&mut self, i: usize, since: Instant) {
         self.0[i] += since.elapsed().as_micros() as u64;
     }
 }
 
 /// The session produced no frame within [`FRAME_TIMEOUT`] (e.g. the window is
 /// minimized). Fresh capture objects cannot fix this, so it is not retried.
+/// (A session that has frames but delivers none newer than the request is a
+/// different failure, retried with a new session: see [`FRESH_LIMIT`].)
 #[derive(Debug)]
 struct FrameTimeout;
 
@@ -167,29 +192,61 @@ impl std::fmt::Display for FrameTimeout {
 
 impl std::error::Error for FrameTimeout {}
 
-/// The objects a capture needs that do not change between captures of the same
-/// window: the D3D11 device and immediate context, its WinRT wrapper, and the
-/// capture item for the window. Creating the device alone cost ~130 ms of a
-/// ~190 ms capture, and doing it on every capture (about two per second during
-/// a series) made captures slow down steadily inside the app
-/// (docs/EXECPLAN_CUSTOM_OCR_MODEL.md M8), so they are created once and reused.
+/// The newest frame the session delivered, with its timestamp (100 ns units on
+/// the `QueryPerformanceCounter` clock) and content size. Written by the
+/// frame-arrived handler on a Windows thread-pool thread, read by captures.
+struct NewestFrame {
+    frame: Direct3D11CaptureFrame,
+    time: i64,
+    size: windows::Graphics::SizeInt32,
+}
+
+type NewestSlot = Arc<Mutex<Option<NewestFrame>>>;
+
+/// Everything a capture of one window needs, created once and kept while a
+/// series holds the session ([`hold_capture_session`]): the D3D11 device and
+/// immediate context, the capture item for the window, and
+/// one frame pool + session that keeps delivering frames into `newest`.
+/// Creating the device alone cost ~130 ms (docs/EXECPLAN_CUSTOM_OCR_MODEL.md M8),
+/// and a new session per capture slowed down steadily, so none of these is
+/// recreated per capture.
 struct CaptureResources {
     hwnd: isize,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    d3d_device: windows::Graphics::DirectX::Direct3D11::IDirect3DDevice,
-    item: GraphicsCaptureItem,
-    /// Frame-pool size for the next capture. Starts at the item's size and
-    /// follows the frames' content size, so a window resize is picked up
-    /// (`GraphicsCaptureItem::Size` keeps reporting the size at creation).
+    /// Kept for as long as the session that captures it.
+    _item: GraphicsCaptureItem,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    arrived_token: windows::Foundation::EventRegistrationToken,
+    newest: NewestSlot,
+    /// The pool's frame size (the window's size when the session opened). A
+    /// frame of another content size means the window was resized
+    /// (`GraphicsCaptureItem::Size` keeps reporting the size at creation); the
+    /// session is then reopened at the new size rather than the pool recreated,
+    /// so no frame of the old pool can reach a capture.
     pool_size: windows::Graphics::SizeInt32,
+}
+
+impl Drop for CaptureResources {
+    fn drop(&mut self) {
+        let _ = self.pool.RemoveFrameArrived(self.arrived_token);
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+        if let Some(n) = self.newest.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = n.frame.Close();
+        }
+    }
 }
 
 // SAFETY: `CaptureResources` is only ever reached through the `RESOURCES`
 // mutex, so no two threads use it at once. The D3D11 device is created without
 // D3D11_CREATE_DEVICE_SINGLETHREADED, so it is free-threaded; the immediate
-// context is not thread-safe but is only used while the mutex is held.
-// `GraphicsCaptureItem` is documented as agile. The `IDirect3DDevice` wrapper
+// context is not thread-safe but is only used while the mutex is held (the
+// frame-arrived handler never touches it). `GraphicsCaptureItem` is documented
+// as agile; the frame pool is created with `CreateFreeThreaded`, whose events
+// and methods may be used from any thread; the session and the frames are WinRT
+// objects created in the multithreaded apartment. The `IDirect3DDevice` wrapper
 // from `CreateDirect3D11DeviceFromDXGIDevice` is not documented as agile, but
 // every thread that captures is in the process's multithreaded apartment:
 // `main` calls `RoInitialize(RO_INIT_MULTITHREADED)` before the GUI or tray
@@ -203,19 +260,52 @@ unsafe impl Send for CaptureResources {}
 /// shared immediate context requires (captures can come from the automation
 /// thread, the screenshot hotkey and the calibration tools). A capture holds it
 /// for at most about one frame timeout (5 s) when the window produces no frames.
-static RESOURCES: std::sync::Mutex<Option<CaptureResources>> = std::sync::Mutex::new(None);
+static RESOURCES: Mutex<Option<CaptureResources>> = Mutex::new(None);
+
+/// How many [`CaptureSessionHold`]s exist. While it is zero, each capture
+/// releases the session when it finishes, so nothing streams frames between
+/// series.
+static HOLDERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Keeps the capture session open between captures while it lives (an
+/// automation series holds one for its whole run); dropping the last one
+/// releases the session, device and capture item.
+pub struct CaptureSessionHold(());
+
+/// Keeps the capture session open until the returned value is dropped.
+/// Captures made while no hold exists open a session, take one frame and
+/// release it again (one-shot captures: screenshot hotkey, calibration tools).
+pub fn hold_capture_session() -> CaptureSessionHold {
+    HOLDERS.fetch_add(1, Ordering::SeqCst);
+    CaptureSessionHold(())
+}
+
+impl Drop for CaptureSessionHold {
+    /// The last hold closes the session (and with it the capture border Windows
+    /// may draw, and the frame copies into the pool). The count drops under the
+    /// `RESOURCES` lock, so a hold taken meanwhile by another thread either
+    /// keeps the count above zero or opens its session after this release —
+    /// never has its session closed by this one.
+    fn drop(&mut self) {
+        let mut slot = RESOURCES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if HOLDERS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            *slot = None;
+        }
+    }
+}
 
 /// Runs the Windows Graphics Capture pipeline for `hwnd` and returns the
 /// sub-image described by `crop`.
 ///
-/// The pipeline: (reuse or create) D3D11 device + capture item → new frame pool
-/// → new capture session (cursor disabled) → wait for its first frame (5 s
-/// timeout) → copy to a CPU-readable staging texture → map → per-pixel
-/// BGRA→RGBA crop copy → unmap → close the frame, session and pool. Every
-/// capture still starts its own session, so the frame it returns is current.
+/// The pipeline: (reuse or create) device + capture item + frame pool + session
+/// → wait for a frame delivered at or after this request (see
+/// `freshness.rs`) → copy it to a CPU-readable staging texture → map →
+/// per-pixel BGRA→RGBA crop copy → unmap. The session stays open while a
+/// [`CaptureSessionHold`] exists and is released after the capture otherwise.
 /// On a failure other than a frame timeout the cached objects are dropped and
-/// the capture is retried once with fresh ones (device loss, a stale item); a
-/// failed request always leaves the cache empty, so the next request rebuilds.
+/// the capture is retried once with fresh ones (device loss, a stale item, a
+/// session that stopped delivering new frames); a failed request always leaves
+/// the cache empty, so the next request rebuilds.
 ///
 /// `verbose` gates all logging: brightness detection polls this several times a
 /// second via `capture_region`, so only the interactive screenshot hotkey logs.
@@ -224,7 +314,7 @@ pub(crate) fn capture_and_crop(
     crop: CropBox,
     verbose: bool,
 ) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let mut phases = PhaseTimes::default();
     let mut slot = RESOURCES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut result = capture_with(&mut slot, hwnd, &crop, verbose, &mut phases);
@@ -237,6 +327,11 @@ pub(crate) fn capture_and_crop(
                 *slot = None;
             }
         }
+    }
+    if HOLDERS.load(Ordering::SeqCst) == 0 && slot.is_some() {
+        let close = Instant::now();
+        *slot = None;
+        phases.add(4, close);
     }
     drop(slot);
     {
@@ -251,7 +346,7 @@ pub(crate) fn capture_and_crop(
 }
 
 /// One capture with the cached objects in `slot`, creating them first when the
-/// slot is empty or holds another window's item.
+/// slot is empty or holds another window's.
 fn capture_with(
     slot: &mut Option<CaptureResources>,
     hwnd: HWND,
@@ -259,123 +354,172 @@ fn capture_with(
     verbose: bool,
     phases: &mut PhaseTimes,
 ) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
-    let setup = std::time::Instant::now();
-    if slot.as_ref().map_or(true, |r| r.hwnd != hwnd.0 as isize) {
-        if verbose {
-            crate::log("Creating D3D11 device and capture item...");
+    // Taken before any session is opened, so every frame of a session this
+    // request opens is at or after it.
+    let request = now_100ns();
+    for _ in 0..2 {
+        if slot.as_ref().map_or(true, |r| r.hwnd != hwnd.0 as isize) {
+            *slot = None;
+            *slot = Some(open_session(hwnd, verbose, phases)?);
         }
-        let (device, context) = create_d3d11_device()?;
-        let d3d_device = create_direct3d_device(&device)?;
-        let item = create_capture_item(hwnd, verbose)?;
-        let pool_size = item.Size()?;
-        *slot = Some(CaptureResources { hwnd: hwnd.0 as isize, device, context, d3d_device, item, pool_size });
+        let res = slot.as_ref().expect("capture resources were just created");
+        let wait = Instant::now();
+        let waited = wait_for_fresh_frame(res, request);
+        phases.add(2, wait);
+        waited?;
+        // Check the size and copy under one lock, so the frame copied is the
+        // frame checked (the handler may replace the newest frame at any time,
+        // only ever with a later one).
+        let copy = Instant::now();
+        let copied = {
+            let newest = res.newest.lock().unwrap_or_else(|p| p.into_inner());
+            let n = newest.as_ref().ok_or_else(|| anyhow!("frame vanished before copy"))?;
+            if n.size == res.pool_size {
+                Some(copy_and_crop(res, &n.frame, crop, verbose))
+            } else {
+                if verbose {
+                    crate::log(&format!(
+                        "Capture size changed to {}x{}; reopening the capture session",
+                        n.size.Width, n.size.Height
+                    ));
+                }
+                None
+            }
+        };
+        phases.add(3, copy);
+        match copied {
+            Some(img) => return img,
+            // The window was resized: a new session is sized to the window and
+            // its frames are all after the request.
+            None => *slot = None,
+        }
     }
-    phases.add(0, setup);
-    let res = slot.as_mut().expect("capture resources were just created");
-    let (img, content_size) = capture_frame(res, crop, verbose, phases)?;
-    if content_size == res.pool_size {
-        return Ok(img);
-    }
-    // The window changed size since the pool size was learned: capture again
-    // with a pool that fits, so the frame is neither clipped nor padded.
-    if verbose {
-        crate::log(&format!(
-            "Capture size changed to {}x{}; re-capturing",
-            content_size.Width, content_size.Height
-        ));
-    }
-    res.pool_size = content_size;
-    let (img, again) = capture_frame(res, crop, verbose, phases)?;
-    if again != res.pool_size {
-        // Still resizing: the frame may be clipped or hold undefined pixels.
-        res.pool_size = again;
-        return Err(anyhow!("window size kept changing during capture ({}x{})", again.Width, again.Height));
-    }
-    Ok(img)
+    Err(anyhow!("window size kept changing during capture"))
 }
 
-/// Opens a frame pool and session on `res`, takes the first frame, crops it,
-/// and returns the image with the frame's content size. The pool (and the
-/// session and event registration, once they exist) are closed on every path.
-fn capture_frame(
-    res: &CaptureResources,
-    crop: &CropBox,
-    verbose: bool,
-    phases: &mut PhaseTimes,
-) -> Result<(ImageBuffer<Rgba<u8>, Vec<u8>>, windows::Graphics::SizeInt32)> {
-    let log_v = |msg: &str| {
-        if verbose {
-            crate::log(msg);
+/// Waits until the newest delivered frame was delivered at or after `request`
+/// (100 ns QPC units).
+fn wait_for_fresh_frame(res: &CaptureResources, request: i64) -> Result<()> {
+    let waiting = Instant::now();
+    loop {
+        let time = res.newest.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|n| n.time);
+        match freshness(request, time, waiting.elapsed(), FRESH_LIMIT, FRAME_TIMEOUT) {
+            Freshness::Use => return Ok(()),
+            Freshness::Stale => {
+                return Err(anyhow!(
+                    "no frame newer than the request within {} ms",
+                    FRESH_LIMIT.as_millis()
+                ))
+            }
+            Freshness::TimedOut => return Err(anyhow::Error::new(FrameTimeout)),
+            Freshness::Wait => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+/// Creates the device, capture item, frame pool and a started, borderless
+/// capture session whose handler keeps the newest frame in `newest`.
+fn open_session(hwnd: HWND, verbose: bool, phases: &mut PhaseTimes) -> Result<CaptureResources> {
+    let setup = Instant::now();
+    if verbose {
+        crate::log("Creating D3D11 device and capture item...");
+    }
+    let (device, context) = create_d3d11_device()?;
+    let d3d_device = create_direct3d_device(&device)?;
+    let item = create_capture_item(hwnd, verbose)?;
+    let pool_size = item.Size()?;
+    phases.add(0, setup);
+
+    let start = Instant::now();
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+        &d3d_device,
+        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        POOL_BUFFERS,
+        pool_size,
+    )?;
+    // Close the pool if anything below fails before `CaptureResources` owns it.
+    let session = match pool.CreateCaptureSession(&item) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = pool.Close();
+            return Err(e.into());
         }
     };
-    if verbose {
-        crate::log(&format!("Capture size: {}x{}", res.pool_size.Width, res.pool_size.Height));
-    }
-
-    let session_start = std::time::Instant::now();
-    let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &res.d3d_device,
-        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-        1,
-        res.pool_size,
-    )?;
-    let mut session = None;
-    let mut token = None;
-    let frame_arrived = Arc::new(AtomicBool::new(false));
-
-    let result = (|| {
-        // Stored at once so the cleanup below closes it on every later failure.
-        let s = &*session.insert(frame_pool.CreateCaptureSession(&res.item)?);
-        // Disable cursor capture to exclude cursor from screenshots
-        s.SetIsCursorCaptureEnabled(false)?;
-        let arrived = frame_arrived.clone();
-        token = Some(frame_pool.FrameArrived(&TypedEventHandler::new(
-            move |_pool: &Option<Direct3D11CaptureFramePool>, _| {
-                arrived.store(true, Ordering::SeqCst);
+    let newest: NewestSlot = Arc::new(Mutex::new(None));
+    let handler_slot = newest.clone();
+    let configured = (|| -> Result<windows::Foundation::EventRegistrationToken> {
+        // Disable cursor capture to exclude cursor from screenshots.
+        session.SetIsCursorCaptureEnabled(false)?;
+        // An open session draws a capture border around the game window unless
+        // told not to; this app may turn it off (measured in M1).
+        if let Err(e) = session.SetIsBorderRequired(false) {
+            crate::log(&format!("Capture border could not be turned off: {e}"));
+        }
+        let token = pool.FrameArrived(&TypedEventHandler::new(
+            move |p: &Option<Direct3D11CaptureFramePool>, _| {
+                if let Some(p) = p {
+                    // Keep only the newest frame; closing the previous one
+                    // returns its buffer to the pool.
+                    while let Ok(frame) = p.TryGetNextFrame() {
+                        let time = frame.SystemRelativeTime()?.Duration;
+                        let size = frame.ContentSize()?;
+                        let old = handler_slot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .replace(NewestFrame { frame, time, size });
+                        if let Some(old) = old {
+                            let _ = old.frame.Close();
+                        }
+                    }
+                }
                 Ok(())
             },
-        ))?);
-        s.StartCapture()?;
-        phases.add(1, session_start);
-        log_v("Capture started, waiting for frame...");
-
-        let frame_start = std::time::Instant::now();
-        while !frame_arrived.load(Ordering::SeqCst) {
-            if frame_start.elapsed() >= FRAME_TIMEOUT {
-                phases.add(2, frame_start);
-                return Err(anyhow::Error::new(FrameTimeout));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let frame = frame_pool.TryGetNextFrame()?;
-        phases.add(2, frame_start);
-        log_v("Got frame");
-
-        let copy_start = std::time::Instant::now();
-        let content = frame.ContentSize().map_err(anyhow::Error::from);
-        let img = content.as_ref().ok().map(|_| copy_and_crop(res, &frame, crop, verbose));
-        let _ = frame.Close();
-        phases.add(3, copy_start);
-        let content = content?;
-        Ok((img.expect("copied when the content size was read")?, content))
+        ))?;
+        Ok(token)
     })();
+    let arrived_token = match configured {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = session.Close();
+            let _ = pool.Close();
+            return Err(e);
+        }
+    };
+    let res = CaptureResources {
+        hwnd: hwnd.0 as isize,
+        device,
+        context,
+        _item: item,
+        pool,
+        session,
+        arrived_token,
+        newest,
+        pool_size,
+    };
+    // From here `res`'s Drop closes everything on failure.
+    res.session.StartCapture()?;
+    phases.add(1, start);
+    if verbose {
+        crate::log(&format!("Capture started: {}x{}", pool_size.Width, pool_size.Height));
+    }
+    Ok(res)
+}
 
-    let close_start = std::time::Instant::now();
-    if let Some(t) = token {
-        let _ = frame_pool.RemoveFrameArrived(t);
+/// The current time in 100 ns units on the `QueryPerformanceCounter` clock, the
+/// clock of `Direct3D11CaptureFrame::SystemRelativeTime`.
+fn now_100ns() -> i64 {
+    let (mut count, mut freq) = (0i64, 0i64);
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut count);
+        let _ = QueryPerformanceFrequency(&mut freq);
     }
-    if let Some(s) = &session {
-        let _ = s.Close();
-    }
-    let _ = frame_pool.Close();
-    phases.add(4, close_start);
-    result
+    (count as i128 * 10_000_000 / freq.max(1) as i128) as i64
 }
 
 /// Copies the frame to a CPU-readable staging texture and extracts `crop` as RGBA.
 fn copy_and_crop(
     res: &CaptureResources,
-    frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
+    frame: &Direct3D11CaptureFrame,
     crop: &CropBox,
     verbose: bool,
 ) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
@@ -515,5 +659,188 @@ fn create_capture_item(hwnd: HWND, verbose: bool) -> Result<GraphicsCaptureItem>
         interop
             .CreateForWindow(hwnd)
             .context("Failed to create capture item for window")
+    }
+}
+
+/// Live checks against the running game (ignored; open the game first). Not unit
+/// tests: they need a real window and take seconds to minutes.
+#[cfg(test)]
+mod live_checks {
+    use super::*;
+
+    fn init() -> HWND {
+        unsafe {
+            let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+        }
+        find_gakumas_window().expect("game window (open the game first)")
+    }
+
+    fn private_mb() -> u64 {
+        let mut pmc = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX::default();
+        pmc.cb = std::mem::size_of_val(&pmc) as u32;
+        unsafe {
+            let _ = windows::Win32::System::ProcessStatus::GetProcessMemoryInfo(
+                windows::Win32::System::Threading::GetCurrentProcess(),
+                &mut pmc as *mut _ as *mut _,
+                pmc.cb,
+            );
+        }
+        (pmc.PrivateUsage / 1_048_576) as u64
+    }
+
+    fn skip_rect() -> crate::automation::config::RelativeRect {
+        crate::automation::config::RelativeRect { x: 0.7, y: 0.78, width: 0.25, height: 0.08 }
+    }
+
+    /// One-shot vs held captures: correct sizes, the session released after a
+    /// one-shot capture and after the hold ends, two threads capturing at once.
+    #[test]
+    #[ignore]
+    fn capture_session_live_check() {
+        let hwnd = init();
+        let full = capture_gakumas_to_buffer(hwnd).expect("one-shot full capture");
+        assert!(RESOURCES.lock().unwrap().is_none(), "one-shot capture must release the session");
+        println!("LIVE one-shot full frame {}x{}", full.width(), full.height());
+
+        let hold = hold_capture_session();
+        take_capture_stats();
+        let region = crate::capture::region::capture_region(hwnd, &skip_rect()).expect("held capture");
+        for _ in 0..299 {
+            crate::capture::region::capture_region(hwnd, &skip_rect()).expect("held capture");
+        }
+        assert!(RESOURCES.lock().unwrap().is_some(), "a held session stays open");
+        let s = take_capture_stats();
+        let ms = |v: u64| v as f64 / s.count as f64 / 1000.0;
+        println!(
+            "LIVE held: {} captures avg {:.1} ms [setup {:.1} session {:.1} frame {:.1} copy {:.1} close {:.1}], region {:?}",
+            s.count, ms(s.total_micros), ms(s.phase_micros[0]), ms(s.phase_micros[1]),
+            ms(s.phase_micros[2]), ms(s.phase_micros[3]), ms(s.phase_micros[4]), region.dimensions()
+        );
+        let raw = hwnd.0 as usize;
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let hwnd = HWND(raw as *mut core::ffi::c_void);
+                    for _ in 0..50 {
+                        crate::capture::region::capture_region(hwnd, &skip_rect()).expect("threaded capture");
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let again = capture_gakumas_to_buffer(hwnd).expect("held full capture");
+        assert_eq!(again.dimensions(), full.dimensions());
+        drop(hold);
+        assert!(RESOURCES.lock().unwrap().is_none(), "dropping the last hold releases the session");
+        println!("LIVE threads ok; session released after the hold");
+    }
+
+    /// Many held captures: capture time and memory must stay flat (M1's comparison).
+    /// `PROBE_N` captures (default 60,000), a line every `PROBE_BLOCK` (default 5,000).
+    #[test]
+    #[ignore]
+    fn capture_long_run_probe() {
+        let hwnd = init();
+        let env = |name: &str, d: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (n, block) = (env("PROBE_N", 60_000), env("PROBE_BLOCK", 5_000));
+        let _hold = hold_capture_session();
+        take_capture_stats();
+        let started = Instant::now();
+        for i in 1..=n {
+            crate::capture::region::capture_region(hwnd, &skip_rect()).expect("capture");
+            if i % block == 0 {
+                let s = take_capture_stats();
+                let ms = |v: u64| v as f64 / s.count as f64 / 1000.0;
+                println!(
+                    "LONGRUN {:6}: avg {:.1} ms [frame {:.1} copy {:.1}] private {} MB ({:.0} s)",
+                    i, ms(s.total_micros), ms(s.phase_micros[2]), ms(s.phase_micros[3]),
+                    private_mb(), started.elapsed().as_secs_f64()
+                );
+            }
+        }
+    }
+
+    /// M3 investigation: run one suspected app component (`PROBE_SUSPECT` = `perf`
+    /// for the developer-mode performance monitor sampled every 100 ms instead of
+    /// every 10 s, `ocr` for the OCR models reading a fixture screenshot nonstop,
+    /// `none` for a control) on its own thread while this thread makes held
+    /// captures at ~5 per second, as detection does. Prints capture time and
+    /// memory every `PROBE_REPORT_SECS` (default 60) for `PROBE_SECS` (default 900).
+    #[test]
+    #[ignore]
+    fn suspect_stress_probe() {
+        let hwnd = init();
+        let env = |name: &str, d: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let suspect = std::env::var("PROBE_SUSPECT").unwrap_or_else(|_| "none".into());
+        let (secs, report) = (env("PROBE_SECS", 900), env("PROBE_REPORT_SECS", 60));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let work = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (stop2, work2) = (stop.clone(), work.clone());
+        let worker = match suspect.as_str() {
+            "perf" => Some(std::thread::spawn(move || {
+                let mut sampler = crate::perf_monitor::Sampler::new();
+                while !stop2.load(Ordering::Relaxed) {
+                    let _ = sampler.sample();
+                    work2.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })),
+            "ocr" => Some(std::thread::spawn(move || {
+                crate::automation::config::init_config();
+                let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+                let cfg: crate::automation::config::AutomationConfig =
+                    serde_json::from_str(&std::fs::read_to_string(root.join("config.json")).unwrap()).unwrap();
+                let regions = cfg.ocr_regions();
+                let img = image::open(root.join("tests/fixtures/model_parity/720x1280_001_20260621_153829.png"))
+                    .expect("fixture (git lfs pull)")
+                    .to_rgba8();
+                while !stop2.load(Ordering::Relaxed) {
+                    crate::ocr::model::read_screenshot_model(&img, &regions).expect("ocr");
+                    work2.fetch_add(1, Ordering::Relaxed);
+                }
+            })),
+            "none" | "reopen" => None,
+            other => panic!("unknown PROBE_SUSPECT {other}"),
+        };
+        let _hold = hold_capture_session();
+        take_capture_stats();
+        let started = Instant::now();
+        let mut next = report;
+        // Timed here too: the performance monitor's sampler takes (and resets)
+        // the capture statistics itself.
+        let (mut own_n, mut own_ms) = (0u64, 0f64);
+        // `reopen`: drop the cached device, item, pool and session every
+        // `PROBE_REOPEN_EVERY` captures (default 5), as the no-newer-frame retry does.
+        let reopen_every = if suspect == "reopen" { env("PROBE_REOPEN_EVERY", 5) } else { 0 };
+        let mut total_n = 0u64;
+        while started.elapsed().as_secs() < secs {
+            total_n += 1;
+            if reopen_every > 0 && total_n % reopen_every == 0 {
+                *RESOURCES.lock().unwrap() = None;
+                work.fetch_add(1, Ordering::Relaxed);
+            }
+            let t = Instant::now();
+            crate::capture::region::capture_region(hwnd, &skip_rect()).expect("capture");
+            own_n += 1;
+            own_ms += t.elapsed().as_secs_f64() * 1000.0;
+            std::thread::sleep(Duration::from_millis(200));
+            if started.elapsed().as_secs() >= next {
+                next += report;
+                let s = take_capture_stats();
+                let ms = |v: u64| v as f64 / s.count.max(1) as f64 / 1000.0;
+                println!(
+                    "SUSPECT {suspect} {:5.0} s: timed {} captures avg {:.1} ms; stats {} captures avg {:.1} ms [frame {:.1} copy {:.1} setup {:.1}] suspect runs {} private {} MB",
+                    started.elapsed().as_secs_f64(), own_n, own_ms / own_n.max(1) as f64, s.count, ms(s.total_micros), ms(s.phase_micros[2]),
+                    ms(s.phase_micros[3]), ms(s.phase_micros[0]), work.load(Ordering::Relaxed), private_mb()
+                );
+                (own_n, own_ms) = (0, 0.0);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        if let Some(w) = worker {
+            w.join().unwrap();
+        }
     }
 }
