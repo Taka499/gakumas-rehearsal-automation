@@ -4,6 +4,7 @@
 
 mod changelog;
 pub(crate) mod clipboard;
+mod column_share;
 pub(crate) mod copyable;
 mod live_chart;
 mod live_layout;
@@ -23,6 +24,8 @@ use tray_icon::{
     TrayIcon, TrayIconBuilder,
 };
 
+use crate::analysis::card::render_column_card_rgba;
+use crate::analysis::charts::live_figure_geometry;
 use crate::automation::runner::{
     extend_automation, get_progress, is_automation_running, resume_automation, start_automation,
     AutomationOutcome,
@@ -146,6 +149,9 @@ pub struct GuiApp {
     /// The single shared slot for the right-click-copy fade notice; painted
     /// over whichever image was copied last (see `copyable`).
     copy_toast: Option<CopyToast>,
+    /// Answer to the last click on a live-panel column; holds a texture, so it
+    /// lives here and not in the `Debug` `GuiState`.
+    card_copy: Option<column_share::CardCopy>,
     /// Whether the 更新履歴 (release history) window is shown. Not persisted.
     show_changelog: bool,
     /// Selected header tab (実行 / 設定).
@@ -220,6 +226,7 @@ impl GuiApp {
             resume_icons: ResumeIconCache::new(),
             review: ReviewController::new(),
             copy_toast: None,
+            card_copy: None,
             show_changelog: false,
             tab: MainTab::Run,
             // The guard returned by get_config() is a temporary here and drops
@@ -1318,11 +1325,26 @@ impl eframe::App for GuiApp {
                             ui,
                             live.map(|(tex, stats)| (tex.id(), tex.size_vec2(), stats)),
                         );
-                        if let (Some(resp), Some((_, stats))) = (figure, live) {
+                        if let (Some((resp, layout)), Some((_, stats))) = (figure, live) {
                             // Right-click copies the figure at native resolution:
                             // re-rendered from the exact stats behind the displayed
                             // texture (the RGBA buffer is not retained after upload).
                             let icons = self.live_chart.icons();
+                            if stats.columns.iter().all(|c| c.count > 0) {
+                                column_share::show(
+                                    ui,
+                                    &resp,
+                                    &layout,
+                                    &live_figure_geometry(icons),
+                                    &mut self.card_copy,
+                                    |k| {
+                                        let icon = icons.map(|i| &i.0[k]);
+                                        let card = render_column_card_rgba(&stats.columns[k], icon)?;
+                                        clipboard::copy_rgba_image(card.0, card.1, &card.2)?;
+                                        Ok(card)
+                                    },
+                                );
+                            }
                             copyable::copy_on_right_click(
                                 ui,
                                 &resp,

@@ -482,7 +482,7 @@ pub fn generate_all_charts(
 
 /// Per-stage box colours shared by the on-disk combined plot and the live
 /// in-memory plot (Stage 1 red, Stage 2 green, Stage 3 blue).
-pub(super) const STAGE_COLORS: [RGBColor; 3] = [
+pub(crate) const STAGE_COLORS: [RGBColor; 3] = [
     RGBColor(220, 80, 80),
     RGBColor(80, 180, 80),
     RGBColor(80, 120, 200),
@@ -684,6 +684,23 @@ pub fn live_figure_geometry(icons: Option<&ColumnIcons>) -> LiveFigureGeometry {
     }
 }
 
+impl LiveFigureGeometry {
+    /// Where a copy mark goes on column `k`'s label, as `(centre x, centre y,
+    /// side)`: the portrait's top-right corner, or beside the text label.
+    pub fn copy_mark(&self, k: usize) -> (f32, f32, f32) {
+        match &self.portraits {
+            Some(portraits) => {
+                let (x, y, w, _) = portraits[k];
+                ((x + w as i32 - 2) as f32, (y + 6) as f32, 30.0)
+            }
+            None => {
+                let y = LIVE_PLOT_SPLIT_Y as i32 + LIVE_TEXT_LABEL_Y + LIVE_TEXT_LABEL_PX as i32 / 2;
+                ((column_center_x(k) + 48) as f32, y as f32, 20.0)
+            }
+        }
+    }
+}
+
 /// Left edge of a `w`-wide portrait centred under column `k`'s box.
 fn portrait_x(k: usize, w: u32) -> i32 {
     column_center_x(k) - w as i32 / 2
@@ -825,6 +842,9 @@ pub fn generate_combined_box_plot(
 const LIVE_PLOT_H: u32 = 620;
 /// Y of the split between the box-plot area and the column-label strip.
 const LIVE_PLOT_SPLIT_Y: u32 = 550;
+/// Text size and top (below the split) of the labels when there are no portraits.
+const LIVE_TEXT_LABEL_PX: u32 = 28;
+const LIVE_TEXT_LABEL_Y: i32 = 12;
 /// Text size of the `S1C1` labels drawn beneath portraits in the live figure
 /// (smaller than the 28 px text-only labels; the portrait carries the identity).
 const LIVE_ICON_TEXT_PX: u32 = 22;
@@ -908,7 +928,14 @@ pub fn render_live_box_plot_rgba(
         // small text when a start page exists, else the bold 28 px text alone.
         // The lower area's local origin (0,0) is its top-left; the box area sits
         // above it.
-        draw_column_labels(&lower, icons, 28, FontStyle::Bold, 12, LIVE_ICON_TEXT_PX)?;
+        draw_column_labels(
+            &lower,
+            icons,
+            LIVE_TEXT_LABEL_PX,
+            FontStyle::Bold,
+            LIVE_TEXT_LABEL_Y,
+            LIVE_ICON_TEXT_PX,
+        )?;
 
         root.present().context("Failed to render live box plot")?;
     }
@@ -993,6 +1020,27 @@ mod tests {
             assert_eq!(px(right, mid), [255; 3], "right of portrait {k}");
             let (l, r) = column_x_range(k);
             assert!(((x + right) as f32 - (l + r)).abs() <= 2.0, "portrait {k} off centre");
+        }
+    }
+
+    #[test]
+    fn copy_marks_stay_in_their_column_and_off_the_text_labels() {
+        for icons in [None, Some(fake_icons())] {
+            let stats = DataSetStats::from_score_rows(&sample_rows());
+            let (w, _, rgba) = render_live_box_plot_rgba(&stats, icons.as_ref()).unwrap();
+            let geometry = live_figure_geometry(icons.as_ref());
+            for k in 0..9 {
+                let (x, y, side) = geometry.copy_mark(k);
+                let (left, right) = column_x_range(k);
+                assert!(x - side / 2.0 >= left && x + side / 2.0 <= right, "mark {k}");
+                if icons.is_none() {
+                    // Nothing of the figure lies under it.
+                    let span = |c: f32| (c - side / 2.0) as u32..(c + side / 2.0) as u32;
+                    for (px, py) in span(y).flat_map(|py| span(x).map(move |px| (px, py))) {
+                        assert_eq!(rgba[((py * w + px) * 4) as usize], 255, "mark {k} on text");
+                    }
+                }
+            }
         }
     }
 

@@ -5,7 +5,7 @@
 use eframe::egui::{self, Color32, RichText, TextureHandle, Vec2};
 
 use super::copyable::CopyToast;
-use super::live_layout::{layout_live_panel, TABLE_ROWS};
+use super::live_layout::{layout_live_panel, LiveLayout, TABLE_ROWS};
 use super::resume_icons::{self, ResumeIconCache};
 use super::state::{AutomationStatus, GuiState, ReviewState};
 use crate::analysis::statistics::{ColumnStats, DataSetStats};
@@ -50,11 +50,12 @@ pub fn abbrev_k(v: f64) -> String {
 /// of `ui`. The table is always whole (see `live_layout`). Rows are Avg, Med,
 /// Max, Min, Q1, Q3; columns are S1C1..S3C3, each under its box; values use the
 /// `abbrev_k` abbreviation so they fit. Returns the figure's response, which
-/// senses clicks; without `live` data the space stays empty.
+/// senses clicks, and where everything went; without `live` data the space stays
+/// empty.
 pub fn render_live_figure(
     ui: &mut egui::Ui,
     live: Option<(egui::TextureId, Vec2, &DataSetStats)>,
-) -> Option<egui::Response> {
+) -> Option<(egui::Response, LiveLayout)> {
     // Each metric is a name plus a field accessor (non-capturing closures coerce to
     // function pointers, so they share one type and live in a single array).
     let metrics: [(&str, fn(&ColumnStats) -> f64); TABLE_ROWS - 1] = [
@@ -88,7 +89,8 @@ pub fn render_live_figure(
         if row == 0 || column == None {
             text = text.strong();
         }
-        ui.put(layout.cell(row, column), egui::Label::new(text).extend());
+        // Not selectable: selecting text would take the clicks that copy a column.
+        ui.put(layout.cell(row, column), egui::Label::new(text).extend().selectable(false));
     };
     for row in (1..TABLE_ROWS).step_by(2) {
         ui.painter().rect_filled(layout.row(row), 0.0, ui.visuals().faint_bg_color);
@@ -102,7 +104,7 @@ pub fn render_live_figure(
             cell(ui, i + 1, Some(k), &abbrev_k(accessor(column)), TABLE_NUMBER_FONT);
         }
     }
-    Some(figure)
+    Some((figure, layout))
 }
 
 /// Renders a run-count input: a numeric DragValue (drag or click-to-type,
