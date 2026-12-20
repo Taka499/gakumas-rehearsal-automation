@@ -9,7 +9,7 @@ When writing complex features or significant refactors, use an ExecPlan (as desc
 When working on execution plans (ExecPlans), always read the full plan document completely before beginning any implementation or summarization. Confirm understanding by listing all milestones/phases before proceeding.
 
 Active ExecPlans (keep their `Progress` sections current; each is self-contained):
-(none)
+- `docs/EXECPLAN_SHARE_COLUMN_CARD.md` — always-visible live stats table + per-column copy-to-clipboard share card (branch `feature/share-column-card`; drafted 2026-12-20).
 
 Completed ExecPlans (immutable history — one line each; full context, decisions, and evidence live in the plan file, durable rules in the ADRs and module notes below):
 - `docs/EXECPLAN_RESUME_AUTOMATION.md` — resume an interrupted automation run into its session folder (committed d968a4a; acceptance passed).
