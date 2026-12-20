@@ -23,26 +23,47 @@ const SCORE_COLUMN_LABELS: [&str; 9] = [
 const TABLE_TEXT_FONT: &str = "table_text";
 const TABLE_NUMBER_FONT: &str = "table_number";
 
-/// Adds the live table's families to `fonts`.
+/// Adds the live table's families to `fonts`. If an embedded font is broken, the
+/// table uses the window's own font and the log says what to do.
 pub fn add_table_fonts(fonts: &mut egui::FontDefinitions) {
+    let checked = crate::analysis::fonts::register();
+    if let Err(e) = &checked {
+        crate::log(&format!("Warning: {:#}", e));
+    }
+    add_table_families(fonts, checked.is_ok());
+}
+
+/// `embedded_ok`: egui panics on font data it cannot read, so the embedded fonts
+/// may only be handed to it once they are known to be fonts.
+fn add_table_families(fonts: &mut egui::FontDefinitions, embedded_ok: bool) {
+    let window_fonts = fonts.families[&egui::FontFamily::Proportional].clone();
     for (name, bytes) in [
         (TABLE_TEXT_FONT, crate::analysis::fonts::TEXT_BOLD),
         (TABLE_NUMBER_FONT, crate::analysis::fonts::NUMBER_MEDIUM),
     ] {
-        fonts.font_data.insert(name.to_owned(), egui::FontData::from_static(bytes));
-        fonts.families.insert(egui::FontFamily::Name(name.into()), vec![name.to_owned()]);
+        let family = match embedded_ok {
+            true => {
+                fonts.font_data.insert(name.to_owned(), egui::FontData::from_static(bytes));
+                vec![name.to_owned()]
+            }
+            false => window_fonts.clone(),
+        };
+        fonts.families.insert(egui::FontFamily::Name(name.into()), family);
     }
 }
 
 /// Abbreviate a score for the compact live table: values >= 1000 use a "k" suffix
 /// (e.g. 284103 -> "284k", 1340813 -> "1341k"); smaller values are shown whole.
-/// Keeps each cell narrow enough that nine columns fit side by side.
+/// No real score reaches 10 million, but a mistyped correction can; those use "M".
+/// Five characters at most, so nine columns fit side by side.
 pub fn abbrev_k(v: f64) -> String {
     let r = v.round();
     if r < 1000.0 {
         format!("{}", r as i64)
-    } else {
+    } else if r < 9_999_500.0 {
         format!("{}k", (r / 1000.0).round() as i64)
+    } else {
+        format!("{}M", (r / 1_000_000.0).round() as i64)
     }
 }
 
@@ -872,14 +893,46 @@ fn render_resume_section(
 mod live_figure_tests {
     use super::*;
 
-    /// Every text the live panel draws in a window of `size`, as
-    /// `(text, where it is, visible area)`, after the layout has settled.
-    fn texts(size: Vec2) -> Vec<(String, egui::Rect, egui::Rect)> {
-        let rows: Vec<[[u32; 3]; 3]> = vec![[[1_199_234; 3]; 3]; 5];
-        let stats = DataSetStats::from_score_rows(&rows);
-        let ctx = egui::Context::default();
+    #[test]
+    fn scores_take_five_characters_at_most() {
+        for (score, text) in [
+            (999, "999"),
+            (284_103, "284k"),
+            (1_340_813, "1341k"),
+            (9_999_499, "9999k"),
+            (9_999_500, "10M"),
+            (u32::MAX, "4295M"),
+        ] {
+            assert_eq!(abbrev_k(score as f64), text);
+        }
+    }
+
+    #[test]
+    fn a_broken_embedded_font_leaves_the_table_readable() {
+        // The broken data is never handed over, or egui would panic on it.
+        let mut fonts = egui::FontDefinitions::default();
+        let known = fonts.font_data.len();
+        add_table_families(&mut fonts, false);
+        assert_eq!(fonts.font_data.len(), known);
+        let texts = texts_with(fonts, Vec2::new(1380.0, 760.0), 1_199_234);
+        assert_eq!(texts.iter().filter(|t| t.0 == "1199k").count(), 54);
+    }
+
+    /// Every text the live panel draws in a window of `size` when all scores are
+    /// `score`, as `(text, where it is, visible area)`, after the layout has settled.
+    fn texts(size: Vec2, score: u32) -> Vec<(String, egui::Rect, egui::Rect)> {
         let mut fonts = egui::FontDefinitions::default();
         add_table_fonts(&mut fonts);
+        texts_with(fonts, size, score)
+    }
+
+    fn texts_with(
+        fonts: egui::FontDefinitions,
+        size: Vec2,
+        score: u32,
+    ) -> Vec<(String, egui::Rect, egui::Rect)> {
+        let stats = DataSetStats::from_score_rows(&[[[score; 3]; 3]; 5]);
+        let ctx = egui::Context::default();
         ctx.set_fonts(fonts);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
         let mut shapes = Vec::new();
@@ -941,14 +994,18 @@ mod live_figure_tests {
 
     #[test]
     fn whole_table_is_visible_at_every_window_size() {
-        for (w, h) in
-            [(1380.0, 760.0), (560.0, 450.0), (1380.0, 450.0), (2400.0, 450.0), (700.0, 1400.0)]
+        let sizes =
+            [(1380.0, 760.0), (560.0, 450.0), (1380.0, 450.0), (2400.0, 450.0), (700.0, 1400.0)];
+        // A high real score, and the widest text a mistyped one can give.
+        let scores = [(1_199_234, "1199k", 2.0), (4_294_000_000, "4294M", 1.0)];
+        for ((w, h), (score, shown, min_gap)) in
+            sizes.into_iter().flat_map(|size| scores.map(|score| (size, score)))
         {
-            let texts = texts(Vec2::new(w, h));
+            let texts = texts(Vec2::new(w, h), score);
             for name in ["Avg", "Med", "Max", "Min", "Q1", "Q3"] {
                 assert_eq!(texts.iter().filter(|t| t.0 == name).count(), 1, "{w}x{h}: {name}");
             }
-            assert_eq!(texts.iter().filter(|t| t.0 == "1199k").count(), 54, "{w}x{h}");
+            assert_eq!(texts.iter().filter(|t| t.0 == shown).count(), 54, "{w}x{h}: {shown}");
             for (text, rect, visible) in &texts {
                 assert!(visible.contains_rect(*rect), "{w}x{h}: {text} at {rect:?}, visible {visible:?}");
             }
@@ -957,7 +1014,7 @@ mod live_figure_tests {
                 for b in &texts[i + 1..] {
                     if a.1.y_range().contains(b.1.center().y) {
                         let gap = (b.1.left() - a.1.right()).max(a.1.left() - b.1.right());
-                        assert!(gap >= 2.0, "{w}x{h}: {} and {} are {gap} apart", a.0, b.0);
+                        assert!(gap >= min_gap, "{w}x{h}: {} and {} are {gap} apart", a.0, b.0);
                     }
                 }
             }

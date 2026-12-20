@@ -372,11 +372,13 @@ mod tests {
 
     #[test]
     fn every_name_and_value_is_whole_and_beside_its_part() {
-        // Spread out, crowded (Q1 = min, Q3 = median), and all equal.
+        // Spread out, crowded (Q1 = min, Q3 = median), all equal, one run, and the
+        // widest number a mistyped correction can give.
         let spread: Vec<u32> = (0..101).map(|i| 400_000 + i * 8_000).collect();
         let crowded = [vec![1_199_234; 60], vec![1_199_300; 41], vec![2_999_999]].concat();
         let equal = vec![528_416; 3];
-        for scores in [spread, crowded, equal] {
+        let mistyped = vec![528_416, u32::MAX];
+        for scores in [spread, crowded, equal, vec![1], mistyped] {
             let col = column(&scores);
             for icon in [None, Some(portrait())] {
                 let (w, h, rgba) = render_column_card_rgba(&col, &scores, icon.as_ref()).unwrap();
