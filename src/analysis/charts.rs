@@ -1005,8 +1005,10 @@ mod tests {
         fn white(p: &[u8; 3]) -> bool {
             p.iter().all(|c| *c > 240)
         }
-        fn size_of(b: [u32; 4]) -> (u32, u32) {
-            (b[2] - b[0], b[3] - b[1])
+        // The ink inside `b`, pixel by pixel, one string a row.
+        fn shape(img: &image::RgbImage, b: [u32; 4], is_ink: fn(&[u8; 3]) -> bool) -> Vec<String> {
+            let row = |y| (b[0]..=b[2]).map(move |x| if is_ink(&img.get_pixel(x, y).0) { '#' } else { '.' });
+            (b[1]..=b[3]).map(|y| row(y).collect()).collect()
         }
         let config = ChartConfig::default();
         let header_bg = RGBColor(
@@ -1014,8 +1016,8 @@ mod tests {
             config.colors.orange_header[1],
             config.colors.orange_header[2],
         );
-        // Ink size of `text` drawn alone with room on every side: what the chart
-        // must show if nothing of it is cut off or missing.
+        // Ink of `text` drawn alone with room on every side: what the chart must
+        // show if nothing of it is cut off, missing or different.
         let alone = |family: &'static str, px: u32, text: &str, on_header: bool| {
             fonts::register().unwrap();
             let mut rgb = vec![0u8; 600 * 200 * 3];
@@ -1027,7 +1029,8 @@ mod tests {
                 root.draw_text(text, &font.color(&fg), (100, 80)).unwrap();
             }
             let img = image::RgbImage::from_raw(600, 200, rgb).unwrap();
-            size_of(ink_box(&img, 0..600, 0..200, if on_header { white } else { dark }))
+            let is_ink = if on_header { white } else { dark };
+            shape(&img, ink_box(&img, 0..600, 0..200, is_ink), is_ink)
         };
 
         let values = [468_813u32, 627_284, 860_894];
@@ -1045,7 +1048,10 @@ mod tests {
 
             let (w, title_h) = (config.layout.chart_width, config.layout.title_height as u32);
             let count = ink_box(&img, w / 2..w, 0..title_h, dark);
-            assert_eq!(size_of(count), alone(fonts::TEXT, size, "(n = 1000)", false), "size {size}: run count");
+            assert!(
+                shape(&img, count, dark) == alone(fonts::TEXT, size, "(n = 1000)", false),
+                "size {size}: run count is not whole"
+            );
             assert!((w - 28..=w - 18).contains(&count[2]), "size {size}: run count ends at {}", count[2]);
 
             let header_h = config.layout.table_header_height as u32;
@@ -1061,8 +1067,14 @@ mod tests {
                 let name_box = ink_box(&img, cell.clone(), title_h..title_h + header_h, white);
                 let value_box =
                     ink_box(&img, cell, title_h + header_h + 2..title_h + table_h - 2, dark);
-                assert_eq!(size_of(name_box), alone(fonts::TEXT, size, name, true), "size {size}: {name}");
-                assert_eq!(size_of(value_box), alone(fonts::NUMBER, size, value, false), "size {size}: {value}");
+                assert!(
+                    shape(&img, name_box, white) == alone(fonts::TEXT, size, name, true),
+                    "size {size}: {name} is not whole"
+                );
+                assert!(
+                    shape(&img, value_box, dark) == alone(fonts::NUMBER, size, value, false),
+                    "size {size}: {value} is not whole"
+                );
                 for (what, b) in [(name, name_box), (value, value_box)] {
                     let off = (b[0] + b[2]) as f32 / 2.0 - middle;
                     assert!(off.abs() <= 4.0, "size {size}: {what} is {off} px off centre");

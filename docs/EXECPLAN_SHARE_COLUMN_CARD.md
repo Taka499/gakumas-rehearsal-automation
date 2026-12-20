@@ -36,7 +36,7 @@ To see it working: build and launch the app, enable the live plot, open a sessio
   Evidence: before/after renders from the ignored test `chart_kinds_preview`; `dropped_text_is_centred_in_its_line_box` fails with the correction set to 0.
 
 - Observation: guessed text widths do not survive a font change. The per-column chart started its run count a fixed 180 px from the right edge, so with the wider LINE Seed JP and `title_size` 40 (a `chart_config.json` setting) 「(n = 1000)」 ran off the canvas; its table headings and values were centred with half the font size per character. All three now anchor by measured width (`Pos::new(HPos::…)`). The card must do the same. Found by the Codex review of the branch.
-  Evidence: `column_chart_text_is_whole_and_aligned_horizontally` at sizes 20, 32 and 40 fails on the old code. It compares each text's ink box with the same text drawn alone, which also showed the "g" of "Average" cut off at heading size 40 (fixed with `fonts::text_reach_px`).
+  Evidence: `column_chart_text_is_whole_and_aligned_horizontally` at sizes 20, 32 and 40 fails on the old code. It compares each text pixel by pixel with the same text drawn alone, which also showed the "g" of "Average" cut off at heading size 40 (fixed with `fonts::text_reach_px`).
 
 - Observation: the portrait drift below is confirmed and fixed; the saved combined chart had it too, since it shares `draw_column_labels`. plotters' own plotting area is 100..1180, as computed.
   Evidence: `column_ranges_tile_the_plotting_area_plotters_uses` compares with `chart.plotting_area().get_pixel_range()` and fails with the old left edge of 80.
