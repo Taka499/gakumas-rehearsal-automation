@@ -2,6 +2,10 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Tasks
+
+Tasks live on the GitHub board `Taka499` project `17` (`.task-board.json`); work them with the `task-board` skill. Branches merge locally into `main` with the user's go, not through pull requests, and the issue is then closed with the skill's `done` step. The repository is public, so everything written in an issue is public at once.
+
 ## ExecPlans
 
 When writing complex features or significant refactors, use an ExecPlan (as described in docs/PLANS.md) from design to implementation.
