@@ -1,8 +1,8 @@
 # Backlog
 
-Ideas parked for later — recorded, not designed or scheduled. Large items need a design pass (`/grill-me`) and an ExecPlan per `docs/PLANS.md` before implementation.
+Tasks moved to the GitHub board named in `CLAUDE.md` § Tasks on 2026-12-20. Add nothing here. This file stays because completed ExecPlans cite it. Where its items went:
 
-- [ ] Review window session picker: let the review window open any past session, not only the latest one (`src/gui/mod.rs::handle_open_review` only opens `latest_session_path`). Parked from `docs/EXECPLAN_CUSTOM_OCR_MODEL.md` D8. (2026-11-19)
-- [ ] Re-read old sessions with the OCR model to surface further historical misreads (including pre-`recovery`-column sessions), feeding adjudicated corrections into `ml/ocr_model/label_overrides.csv`. Parked from `docs/EXECPLAN_CUSTOM_OCR_MODEL.md` D7. (2026-11-19)
-- [ ] Skip-button recognition fails on some PCs (user feedback from two users, one on an AMD Radeon RX 5700 XT, Windows 11, 1920x1080 @ 75 Hz): the histogram match against `resources/template/rehearsal/skip_button_ref.png` never confirms; each user fixed it by cropping their own slightly larger reference image, and one user's image did not work for the other, so the rendering differs per environment. Options: (a) a 設定-tab button that re-captures the skip-button reference from the user's own screen (the capture code exists in the legacy tray app's reference-capture menu); (b) more tolerant matching, after reading their logged similarity values (`session.log` via the feedback form). Recommended: (a), after `docs/EXECPLAN_CUSTOM_OCR_MODEL.md`. (2026-11-25)
-- [x] One long-lived capture session instead of a new frame pool + session per capture — promoted to `docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` (2026-11-29). Correction to the first version of this entry: capture time does not "hold" after ~200 iterations; the 2,000-iteration run of 2026-11-28 showed it rising to ~190 ms with memory still growing ~0.18 MB per iteration, so the app is back to the pre-branch check speed by ~2,000 rehearsals. (2026-11-27)
+- Review window session picker: issue #2.
+- Re-reading old sessions with the OCR model: issue #3.
+- Skip-button recognition fails on some PCs: issue #4.
+- One long-lived capture session: done in `docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md`.
