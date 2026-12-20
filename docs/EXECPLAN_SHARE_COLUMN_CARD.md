@@ -28,7 +28,8 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 - [x] (2026-12-20 14:44Z) M4 — the share-card renderer (`src/analysis/card.rs`); the box itself is drawn by `charts::draw_box`, shared with the nine-box charts, whose output stayed byte-identical.
 - [x] (2026-12-20 14:44Z) M5 — column highlight, copy mark, click-to-copy, ✓ and thumbnail (`src/gui/column_share.rs`), driven by pointer events in tests and looked at in rendered frames. The clipboard write and the real app are still untested (M6).
 - [x] (2026-12-20 16:59Z) M6, user acceptance: the table, the click-to-copy and the share card with its histogram accepted by the user in the release build (issues #10 to #15).
-- [ ] M6, the rest: Codex review of the whole branch (round R6 raised two findings, both fixed), merge into `main` with the user's go, close-out. CHANGELOG text is drafted in Artifacts and Notes.
+- [x] (2026-12-20 17:15Z) M6, the rest: Codex review of the whole branch (round R6 raised two findings, both fixed; round R7 LGTM), merged into `main` as 92e3714 with the user's go (issue #16) and pushed; issue #6 closed.
+- [x] (2026-12-20 17:15Z) Close-out: retrospective, `docs/adr/0017-charts-draw-only-with-embedded-fonts.md`, CLAUDE.md index. Plan complete.
 
 
 ## Surprises & Discoveries
@@ -153,8 +154,19 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 
 ## Outcomes & Retrospective
 
-(Not started.)
+Achieved. The statistics table is whole at every window size down to 560 × 450, under the figure it belongs to, and a click on any column copies a card that explains itself: portrait, stage, run count, box plot with a histogram of the runs, and the six values by name. No text in the window explains the click. The user accepted the table, the click-to-copy and the card in the release build (issues #10 to #15). 228 tests pass.
 
+Changed on the way. The card's Japanese labels led to embedding the fonts, which changed every chart's text. The card's look changed several times after the user tried it, the histogram last.
+
+Not confirmed one by one. The user accepted the build as a whole; the manual steps listed under Validation and Acceptance, such as a session without `start_page.png`, were not reported separately. They are covered by tests and by rendered frames the agent looked at. The clipboard write itself is only checked by the user's use of it.
+
+Left as it is. Captions and axis titles sit 2 to 6 px high, because plotters has no setting for them. Without a portrait, the three cards of a stage carry nothing that tells them apart (user decision). The CHANGELOG text in Artifacts and Notes waits for the next release.
+
+Lessons.
+
+- Rendered mock-ups made from the user's own data settled the card's layout in one answer; the layouts described in words before them were tried and undone.
+- A plot that fits its whole range into a fixed height says little when a few runs lie far out. Looking at real data first (the box covered 18 to 26 % of the range) would have shown that before the first card was built.
+- A test that draws text alone and compares it pixel by pixel with the chart found faults that a check for "some ink here" had passed.
 
 ## Context and Orientation
 
