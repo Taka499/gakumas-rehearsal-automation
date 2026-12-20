@@ -27,7 +27,8 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 - [x] (2026-12-20 13:43Z) M3 — the statistics table is always whole (`src/gui/live_layout.rs`, `render::render_live_figure`), in the figure's two fonts; tested on the laid-out texts at five window shapes. The user accepted it in the real app on 2026-12-20 (issue #10).
 - [x] (2026-12-20 14:44Z) M4 — the share-card renderer (`src/analysis/card.rs`); the box itself is drawn by `charts::draw_box`, shared with the nine-box charts, whose output stayed byte-identical.
 - [x] (2026-12-20 14:44Z) M5 — column highlight, copy mark, click-to-copy, ✓ and thumbnail (`src/gui/column_share.rs`), driven by pointer events in tests and looked at in rendered frames. The clipboard write and the real app are still untested (M6).
-- [ ] M6 — user acceptance in the real app; CHANGELOG text drafted.
+- [x] (2026-12-20 16:59Z) M6, user acceptance: the table, the click-to-copy and the share card with its histogram accepted by the user in the release build (issues #10 to #15).
+- [ ] M6, the rest: Codex review of the whole branch (round R6 raised two findings, both fixed), merge into `main` with the user's go, close-out. CHANGELOG text is drafted in Artifacts and Notes.
 
 
 ## Surprises & Discoveries
@@ -57,6 +58,11 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 - Observation: the portrait/label strip under the live figure is positioned with a hand-written `chart_left = 80`, `chart_width = 1100`, but plotters places the plotting area at x = margin (20) + y-label area (80) = 100 through 1180. The portraits are therefore centred up to ~19 px (canvas pixels) left of their boxes, worst at S1C1 and nearly zero at S3C3. Not yet measured on a rendered image — M2 confirms it.
   Evidence: `src/analysis/charts.rs::render_live_box_plot_rgba` (`let chart_left = 80i32; // Match y_label_area_size`) versus `ChartBuilder::on(&upper).margin(20).y_label_area_size(80)`; `draw_column_labels` computes `center_x = chart_left + idx*chart_width/9 + box_width/2` = 141 for S1C1, while the box centre is 100 + 0.5 × 120 = 160.
 
+
+- Observation: egui panics on font data it cannot read (`epaint` 0.29.1, `ab_glyph_font_from_font_data`), so a font left as a Git LFS pointer would have crashed the app at startup, before the chart code could report it. The table's fonts are now handed to egui only after `fonts::register` accepted all of them; otherwise the table uses the window's own font and the log says what to do.
+  Evidence: Codex round R6; the window tests pass with `IBMPlexSans-Medium.ttf` replaced by its 131-byte pointer.
+- Observation: the review window accepts any `u32` as a corrected score, and `10000k` and longer is wider than the room a table column keeps in a small window. `abbrev_k` now writes values from 10 million up in `M` (`4295M` at most), so no cell exceeds five characters.
+  Evidence: Codex round R6; `whole_table_is_visible_at_every_window_size` runs with `4294M` in every cell and fails without the change.
 
 ## Decision Log
 
