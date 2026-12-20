@@ -24,13 +24,16 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 - [x] (2026-12-20 09:43Z) M1 — spike: Japanese text renders in a plotters bitmap. Meiryo / Yu Gothic / MS Gothic draw Japanese by family name (regular and bold); `sans-serif` and any uninstalled family name draw the Latin text only and silently omit Japanese. Font choice for the card is therefore by file existence (see Decision Log). Spike test `analysis::charts::tests::japanese_text_renders_spike` kept (`#[ignore]`) until M4's tests replace it.
 - [x] (2026-12-20 12:07Z) M1b — chart fonts embedded (`src/analysis/fonts.rs`, `resources/fonts/`): LINE Seed JP for text, IBM Plex Sans for numbers, in every chart. The M1 spike test is gone; `analysis::fonts::tests` covers Japanese glyphs, digit widths and vertical centring.
 - [x] (2026-12-20 12:07Z) M2 — one shared column geometry (`column_x_range`, `live_figure_geometry` in `src/analysis/charts.rs`); portraits and labels centred under their boxes in the live and combined charts.
-- [ ] M3 — the statistics table is always fully visible.
+- [x] (2026-12-20 13:43Z) M3 — the statistics table is always whole (`src/gui/live_layout.rs`, `render::render_live_figure`), in the figure's two fonts; tested on the laid-out texts at five window shapes. Not yet seen in the real app (M6).
 - [ ] M4 — the column share-card renderer.
 - [ ] M5 — column hover, copy icon, click-to-copy, ✓ + thumbnail feedback.
 - [ ] M6 — user acceptance in the real app; CHANGELOG text drafted.
 
 
 ## Surprises & Discoveries
+
+- Observation: a resizable `egui::SidePanel` takes its content's width, so without the old `ScrollArea` the live panel shrank to its 380-point minimum before the first result. `render_live_figure` therefore claims the whole area, with or without data. At the smallest window (560 × 450) the panel's minimum width runs past the window, so the layout uses only the visible part (`ui.clip_rect()`).
+  Evidence: `panel_keeps_its_width_with_and_without_data` reports 380 without the claim; `whole_table_is_visible_at_every_window_size` finds only 42 of 54 values at 560 × 450 without the clip.
 
 - Observation: plotters uses either system fonts (`ttf` feature) or registered ones (`ab_glyph`), never both, so embedding a font for the card switches all charts. Its `ab_glyph` backend also puts the baseline at half the font size, which draws text too high (about 4 px at size 22): axis numbers sat above their ticks and the column charts' table headings touched the top edge. `fonts::drop_px(family, px)` corrects it; every `draw_text` call and `y_label_offset` must add it, the card's included. Text plotters places itself and offers no vertical offset for (captions, axis descriptions, x-axis numbers) stays uncorrected: it sits 2 to 6 px off in free space and touches nothing.
   Evidence: before/after renders from the ignored test `chart_kinds_preview`; `dropped_text_is_centred_in_its_line_box` fails with the correction set to 0.
@@ -52,6 +55,14 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 
 
 ## Decision Log
+
+- Decision: the live table uses the figure's fonts, LINE Seed JP Bold for names and IBM Plex Sans Medium for values.
+  Rationale: user choice (issue #9): the table sits right under the figure.
+  Date/Author: 2026-12-20 / user.
+
+- Decision: below full size the table's font shrinks with its columns, with no lower limit, instead of stopping at 11 points and clipping. The layout solves figure and table together, so `layout_live_panel(avail, figure_px)` takes no table height and returns the font size; there is no `table_font_size`.
+  Rationale: a clipped number is the fault this milestone removes. `1199k` needs 3 times the font size in IBM Plex Sans, and 3.5 keeps neighbours apart, so 11 points needs a 39-point column; at 560 × 450 a column is about 24 points and the font about 7. The figure's texture has mipmaps so it stays clean at such sizes.
+  Date/Author: 2026-12-20 / agent.
 
 - Decision: the card labels the median 「中央」, not 「中央値」. (The M1 spike evidence below keeps the string it actually drew.)
   Rationale: user direction.
@@ -157,7 +168,9 @@ Rendering and hit-testing must agree exactly on where each column is, so the geo
 
 Tests: the geometry matches plotters' own plotting area; column ranges tile the plotting area with no gaps; each portrait rect is centred on its box centre (k + 0.5). The existing `render_live_box_plot_rgba` tests keep passing (canvas size unchanged); the existing pixel-probe test that looks for a portrait at a computed x is updated to use the geometry.
 
-### Milestone 3 — the statistics table is always fully visible
+### Milestone 3 — the statistics table is always fully visible (done)
+
+Built with a different signature and font rule than described below; see the Decision Log and Interfaces and Dependencies.
 
 Restructure the live panel in `src/gui/mod.rs` so nothing scrolls: remove the `ScrollArea` around the live panel's contents. Lay out top-down: heading, count line, figure, table. The table's height is fixed (seven rows: header + six metrics, at the row height the table font gives); the figure gets the remaining height. Put the arithmetic in a pure function in a new file `src/gui/live_layout.rs`:
 
@@ -257,15 +270,15 @@ In `src/analysis/charts.rs` (or `src/analysis/card.rs`):
 
 In `src/gui/live_layout.rs`:
 
-    pub struct LiveLayout { pub figure: egui::Rect, pub table: egui::Rect, pub scale: f32 }
-    pub fn layout_live_panel(avail: egui::Rect, fig_size: egui::Vec2, table_height: f32) -> LiveLayout;
-    pub fn table_font_size(col_width: f32) -> f32;
+    pub struct LiveLayout { pub figure: egui::Rect, pub table: egui::Rect, pub scale: f32, pub font: f32 }
+    impl LiveLayout { pub fn column(&self, k: usize) -> Rangef; pub fn cell(&self, row: usize, k: Option<usize>) -> Rect; pub fn row(&self, row: usize) -> Rect }
+    pub fn layout_live_panel(avail: egui::Rect, figure_px: egui::Vec2) -> LiveLayout;
 
 In `src/gui/column_share.rs`:
 
     pub fn column_at(pos: egui::Pos2, rects: &[egui::Rect; 9]) -> Option<usize>;
     pub struct ColumnCopyFeedback { /* column, born, thumbnail texture, ok */ }
 
-`src/gui/render.rs::render_live_stats_table` gains the column x ranges as a parameter.
+`src/gui/render.rs::render_live_figure(ui, Option<(TextureId, Vec2, &DataSetStats)>) -> Option<Response>` replaces `render_live_stats_table`: it draws figure and table and returns the figure's response.
 
 Revision 2026-12-20: added M1b (embedded fonts) after the user chose them from samples, and recorded M2's result. `column_x_range` became a free function because both nine-box charts share it and it does not depend on the portraits.
