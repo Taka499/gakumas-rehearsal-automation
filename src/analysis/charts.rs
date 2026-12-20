@@ -412,7 +412,9 @@ fn draw_stats_table_top(
         }
 
         // Draw header text (white, centered)
-        let header_text_y = 5 + fonts::drop_px(fonts::TEXT, config.font.table_header_size);
+        // Moved up where a large font would push a "g" past the row.
+        let header_text_y = (5 + fonts::drop_px(fonts::TEXT, config.font.table_header_size))
+            .min(header_height - fonts::text_reach_px(config.font.table_header_size));
         area.draw_text(
             header,
             &header_font.color(&WHITE).pos(centered),
@@ -980,8 +982,54 @@ mod tests {
         }
     }
 
+    /// Bounding box `(left, top, right, bottom)` of the ink inside a rectangle.
+    fn ink_box(
+        img: &image::RgbImage,
+        xs: std::ops::Range<u32>,
+        ys: std::ops::Range<u32>,
+        is_ink: fn(&[u8; 3]) -> bool,
+    ) -> [u32; 4] {
+        let hit: Vec<(u32, u32)> = ys
+            .flat_map(|y| xs.clone().map(move |x| (x, y)))
+            .filter(|(x, y)| is_ink(&img.get_pixel(*x, *y).0))
+            .collect();
+        let (l, r) = (hit.iter().map(|p| p.0).min().unwrap(), hit.iter().map(|p| p.0).max().unwrap());
+        [l, hit[0].1, r, hit[hit.len() - 1].1]
+    }
+
     #[test]
-    fn column_chart_text_stays_placed_at_any_font_size() {
+    fn column_chart_text_is_whole_and_aligned_horizontally() {
+        fn dark(p: &[u8; 3]) -> bool {
+            p.iter().all(|c| *c < 100)
+        }
+        fn white(p: &[u8; 3]) -> bool {
+            p.iter().all(|c| *c > 240)
+        }
+        fn size_of(b: [u32; 4]) -> (u32, u32) {
+            (b[2] - b[0], b[3] - b[1])
+        }
+        let config = ChartConfig::default();
+        let header_bg = RGBColor(
+            config.colors.orange_header[0],
+            config.colors.orange_header[1],
+            config.colors.orange_header[2],
+        );
+        // Ink size of `text` drawn alone with room on every side: what the chart
+        // must show if nothing of it is cut off or missing.
+        let alone = |family: &'static str, px: u32, text: &str, on_header: bool| {
+            fonts::register().unwrap();
+            let mut rgb = vec![0u8; 600 * 200 * 3];
+            {
+                let root = BitMapBackend::with_buffer(&mut rgb, (600, 200)).into_drawing_area();
+                let (bg, fg) = if on_header { (header_bg, WHITE) } else { (WHITE, BLACK) };
+                root.fill(&bg).unwrap();
+                let font = (family, px).into_font().style(FontStyle::Bold);
+                root.draw_text(text, &font.color(&fg), (100, 80)).unwrap();
+            }
+            let img = image::RgbImage::from_raw(600, 200, rgb).unwrap();
+            size_of(ink_box(&img, 0..600, 0..200, if on_header { white } else { dark }))
+        };
+
         let values = [468_813u32, 627_284, 860_894];
         let rows: Vec<[[u32; 3]; 3]> = values.iter().map(|v| [[*v; 3]; 3]).collect();
         let stats = DataSetStats::from_score_rows(&rows);
@@ -994,29 +1042,30 @@ mod tests {
             let path = dir.path().join(format!("{size}.png"));
             generate_column_chart("S2C3", &values, &stats.columns[0], 1000, &path, &config).unwrap();
             let img = image::open(&path).unwrap().to_rgb8();
-            // First and last x holding a pixel `is_ink` accepts, inside a rectangle.
-            let extent = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>, is_ink: fn(&[u8; 3]) -> bool| {
-                let hit: Vec<u32> =
-                    xs.filter(|x| ys.clone().any(|y| is_ink(&img.get_pixel(*x, y).0))).collect();
-                (hit[0], hit[hit.len() - 1])
-            };
-            let dark: fn(&[u8; 3]) -> bool = |p| p.iter().all(|c| *c < 100);
-            let white: fn(&[u8; 3]) -> bool = |p| p.iter().all(|c| *c > 240);
 
             let (w, title_h) = (config.layout.chart_width, config.layout.title_height as u32);
-            let (_, right) = extent(w / 2..w, 0..title_h, dark);
-            assert!((w - 28..=w - 18).contains(&right), "size {size}: run count ends at {right} of {w}");
+            let count = ink_box(&img, w / 2..w, 0..title_h, dark);
+            assert_eq!(size_of(count), alone(fonts::TEXT, size, "(n = 1000)", false), "size {size}: run count");
+            assert!((w - 28..=w - 18).contains(&count[2]), "size {size}: run count ends at {}", count[2]);
 
             let header_h = config.layout.table_header_height as u32;
             let table_h = config.layout.table_height as u32;
-            for i in 0..4 {
+            for (i, (name, value)) in
+                [("Min", "468813"), ("Average", "652330"), ("Median", "627284"), ("Max", "860894")]
+                    .into_iter()
+                    .enumerate()
+            {
+                let i = i as u32;
                 let cell = i * w / 4 + 3..(i + 1) * w / 4 - 3;
                 let middle = (cell.start + cell.end) as f32 / 2.0;
-                let header = extent(cell.clone(), title_h + 2..title_h + header_h - 2, white);
-                let value = extent(cell, title_h + header_h + 2..title_h + table_h - 2, dark);
-                for (what, (l, r)) in [("header", header), ("value", value)] {
-                    let off = (l + r) as f32 / 2.0 - middle;
-                    assert!(off.abs() <= 4.0, "size {size}: {what} {i} is {off} px off centre");
+                let name_box = ink_box(&img, cell.clone(), title_h..title_h + header_h, white);
+                let value_box =
+                    ink_box(&img, cell, title_h + header_h + 2..title_h + table_h - 2, dark);
+                assert_eq!(size_of(name_box), alone(fonts::TEXT, size, name, true), "size {size}: {name}");
+                assert_eq!(size_of(value_box), alone(fonts::NUMBER, size, value, false), "size {size}: {value}");
+                for (what, b) in [(name, name_box), (value, value_box)] {
+                    let off = (b[0] + b[2]) as f32 / 2.0 - middle;
+                    assert!(off.abs() <= 4.0, "size {size}: {what} is {off} px off centre");
                 }
             }
         }

@@ -58,6 +58,12 @@ pub fn drop_px(family: &str, px: u32) -> i32 {
     (px as f32 * fraction).round() as i32
 }
 
+/// How far below its draw position [`TEXT`] at `px` reaches, descenders
+/// included: the baseline is at half the size, the descenders end below it.
+pub fn text_reach_px(px: u32) -> i32 {
+    (px as f32 * 0.72).ceil() as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
