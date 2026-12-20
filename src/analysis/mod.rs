@@ -7,6 +7,7 @@
 //! - JSON export of statistics
 //! - Configurable chart styling via chart_config.json
 
+pub mod card;
 pub mod charts;
 pub mod config;
 pub mod csv_reader;
