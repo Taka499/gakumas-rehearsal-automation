@@ -24,13 +24,17 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 - [x] (2026-12-20 09:43Z) M1 — spike: Japanese text renders in a plotters bitmap. Meiryo / Yu Gothic / MS Gothic draw Japanese by family name (regular and bold); `sans-serif` and any uninstalled family name draw the Latin text only and silently omit Japanese. Font choice for the card is therefore by file existence (see Decision Log). Spike test `analysis::charts::tests::japanese_text_renders_spike` kept (`#[ignore]`) until M4's tests replace it.
 - [x] (2026-12-20 12:07Z) M1b — chart fonts embedded (`src/analysis/fonts.rs`, `resources/fonts/`): LINE Seed JP for text, IBM Plex Sans for numbers, in every chart. The M1 spike test is gone; `analysis::fonts::tests` covers Japanese glyphs, digit widths and vertical centring.
 - [x] (2026-12-20 12:07Z) M2 — one shared column geometry (`column_x_range`, `live_figure_geometry` in `src/analysis/charts.rs`); portraits and labels centred under their boxes in the live and combined charts.
-- [x] (2026-12-20 13:43Z) M3 — the statistics table is always whole (`src/gui/live_layout.rs`, `render::render_live_figure`), in the figure's two fonts; tested on the laid-out texts at five window shapes. Not yet seen in the real app (M6).
-- [ ] M4 — the column share-card renderer.
-- [ ] M5 — column hover, copy icon, click-to-copy, ✓ + thumbnail feedback.
+- [x] (2026-12-20 13:43Z) M3 — the statistics table is always whole (`src/gui/live_layout.rs`, `render::render_live_figure`), in the figure's two fonts; tested on the laid-out texts at five window shapes. The user accepted it in the real app on 2026-12-20 (issue #10).
+- [x] (2026-12-20 14:44Z) M4 — the share-card renderer (`src/analysis/card.rs`); the box itself is drawn by `charts::draw_box`, shared with the nine-box charts, whose output stayed byte-identical.
+- [x] (2026-12-20 14:44Z) M5 — column highlight, copy mark, click-to-copy, ✓ and thumbnail (`src/gui/column_share.rs`), driven by pointer events in tests and looked at in rendered frames. The clipboard write and the real app are still untested (M6).
 - [ ] M6 — user acceptance in the real app; CHANGELOG text drafted.
 
 
 ## Surprises & Discoveries
+
+- Observation: table cells drawn as egui labels are selectable text by default, which would take the clicks meant for the column, so they are now `.selectable(false)`.
+- Observation: egui gives a pointer in the 6-point gap between figure and table to the nearer of the two, so a pointer moving down a column never leaves it and no extra hit area is needed.
+  Evidence: `a_click_anywhere_on_a_column_copies_that_column` passes for a click in the gap with and without one.
 
 - Observation: a resizable `egui::SidePanel` takes its content's width, so without the old `ScrollArea` the live panel shrank to its 380-point minimum before the first result. `render_live_figure` therefore claims the whole area, with or without data. At the smallest window (560 × 450) the panel's minimum width runs past the window, so the layout uses only the visible part (`ui.clip_rect()`).
   Evidence: `panel_keeps_its_width_with_and_without_data` reports 380 without the claim; `whole_table_is_visible_at_every_window_size` finds only 42 of 54 values at 560 × 450 without the clip.
@@ -55,6 +59,18 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 
 
 ## Decision Log
+
+- Decision: the figure and the table are two click areas, and the column follows from the pointer's position, instead of one click area per column laid over both.
+  Rationale: an area over the figure takes its right-clicks, which must keep copying the whole figure; `a_right_click_on_a_column_is_still_the_figures` fails with such an overlay.
+  Date/Author: 2026-12-20 / agent.
+
+- Decision: the card has its portrait, label and run count in a header, and the average as the last row of the value column under a rule. It is 640 px wide.
+  Rationale: all six values then line up in one column, and the average, which is no part of a box plot, is set apart from the five that are. Portraits are only about 82 × 109 px in a captured start page, so a larger card would show them blurred or tiny.
+  Date/Author: 2026-12-20 / agent.
+
+- Decision: the thumbnail stays 2 seconds before it fades, longer than the 0.9 of the plain copy notice.
+  Rationale: it is the only explanation of what a click does, so it has to be up long enough to look at.
+  Date/Author: 2026-12-20 / agent.
 
 - Decision: the live table uses the figure's fonts, LINE Seed JP Bold for names and IBM Plex Sans Medium for values.
   Rationale: user choice (issue #9): the table sits right under the figure.
@@ -183,7 +199,9 @@ Change `render_live_stats_table` to take the screen x ranges of the nine columns
 
 Tests (pure): `layout_live_panel` keeps the table inside `avail` for a sweep of sizes including the window minimum (560 × 450 window → panel about 380 × 350); the figure never overlaps the table; `table_font_size` is monotonic and clamped. Manual: drag the window to its minimum and to a very wide/short shape — Q3 always visible, no scrollbar.
 
-### Milestone 4 — the column share card
+### Milestone 4 — the column share card (done)
+
+Built with the layout and signature in the Decision Log and Interfaces and Dependencies, which differ in places from the text below.
 
 Add `render_column_card_rgba(col: &ColumnStats, label: &str, stage: usize, icon: Option<&ColumnIcon>) -> Result<(u32, u32, Vec<u8>)>` in `src/analysis/charts.rs` (or a new `src/analysis/card.rs` if `charts.rs` passes 1,000 lines — it is at 980). Canvas about 640 × 480, white background. Layout, top-left to bottom-right: the portrait (if any) and the label `S2C3` in bold; under them, one box plot in the column's stage colour, drawn with the same element styles as the nine-box figure (`STAGE_COLORS`, `MEDIAN_COLOR`, `WHISKER_COLOR`) so a reader of both recognises it; to the right of the box, at the height of each element, its name and full value — 最大, Q3, 中央, Q1, 最小 — each joined to its element by a short thin leader line; below, 平均 with its value and the run count 「{count} 回」.
 
@@ -191,7 +209,9 @@ Labels can collide when values are close (for example Q1 and 最小 on a tight d
 
 Tests: `spread_labels` (no-op when separated; pushes apart a cluster; respects bounds; keeps order); `format_thousands` (0, 999, 1000, 1199234); the card renders at the expected size with and without a portrait; a pixel probe finds the median colour at the median's y in the box and dark label pixels to its right. Write one rendered card to `$TMPDIR` in an `#[ignore]`d test so a human can look at it; attach the observation to Artifacts.
 
-### Milestone 5 — hover, icon, click, feedback
+### Milestone 5 — hover, icon, click, feedback (done)
+
+Built with two click areas and other names than below; see the Decision Log and Interfaces and Dependencies.
 
 New module `src/gui/column_share.rs`, called from the live panel code in `src/gui/mod.rs` after the figure and table are drawn. Given the `LiveLayout`, the `LiveFigureGeometry`, and the pointer position, it computes each column's screen rect — from the figure top down through the bottom of the table, across that column's x range — with a pure `column_at(pos, rects) -> Option<usize>`.
 
@@ -252,19 +272,40 @@ M1 spike image (`japanese_text_spike.png`, 900 × 420, one row per candidate, 28
     MS Gothic:       最大 中央値 平均 Q1 Q3 522 回   (monospaced, bitmap-like)
     Not A Font:      Q1 Q3 522                      <- silent fallback, Japanese omitted
 
-(Still to fill: a description of a rendered card, test transcripts, the drafted CHANGELOG text.)
+Cards as rendered by the ignored test `analysis::card::tests::card_preview` (written to the temp directory): portrait, `S2C3` and 「522 回」 on top; the box plot on the left in the stage's colour; 最大, Q3, 中央, Q1, 最小 and 平均 with full values in one column on the right, each of the first five joined to its part by a thin line. Where four values coincide, their rows fan out from the one point.
+
+CHANGELOG text for the next release:
+
+    ライブ分布からアイドル1人分の成績を画像でコピーできるようになり、統計の表が常にすべて表示されるようになりました
+
+    - ライブ分布で、アイドルの列をクリックすると、その1人分の成績カード（顔アイコン、箱ひげ図、最大・Q3・中央・Q1・最小・平均、回数）が画像としてクリップボードにコピーされます。X や Discord にそのまま貼り付けられます
+    - グラフ全体のコピーは、これまでどおり右クリックです
+    - ウィンドウの大きさに合わせてグラフが縮み、統計の表（Q3 の行まで）が常に表示されるようになりました。表の各列は、グラフの箱の真下にそろいます
+    - グラフの文字を、見やすいフォント（LINE Seed JP、IBM Plex Sans）に変更しました
+    - 顔アイコンが箱の中心から少し左にずれていたのを修正しました
+
+    ### English
+    - Live panel: clicking an idol's column (box, portrait or table cells) copies a 640 px share card of that column to the clipboard; a copy mark on each label, a column highlight and a thumbnail of the copied card show it. Right-click still copies the whole figure.
+    - The live panel no longer scrolls: figure and statistics table are fitted into it together (`live_layout.rs`), and table columns sit under their boxes.
+    - Charts are drawn with embedded LINE Seed JP and IBM Plex Sans (SIL OFL 1.1) instead of system fonts.
+    - Portraits and labels are centred under their boxes in the live and combined charts.
 
 
 ## Interfaces and Dependencies
 
 No new crates; plotters runs with `ab_glyph` in place of `ttf` (M1b). At the end of the plan these exist:
 
-In `src/analysis/charts.rs` (or `src/analysis/card.rs`):
+In `src/analysis/charts.rs`:
 
     pub struct LiveFigureGeometry { pub width: u32, pub height: u32, pub portraits: Option<[(i32, i32, u32, u32); 9]> }
     pub fn live_figure_geometry(icons: Option<&ColumnIcons>) -> LiveFigureGeometry;
+    impl LiveFigureGeometry { pub fn copy_mark(&self, k: usize) -> (f32, f32, f32) }  // centre x, centre y, side
     pub fn column_x_range(k: usize) -> (f32, f32);
-    pub fn render_column_card_rgba(col: &ColumnStats, label: &str, stage: usize, icon: Option<&ColumnIcon>) -> anyhow::Result<(u32, u32, Vec<u8>)>;
+    pub(super) fn draw_box(chart, x_center: f64, stage: usize, col_stats: &ColumnStats, strokes: &BoxStrokes) -> Result<()>;
+
+In `src/analysis/card.rs` (label and stage colour come from `ColumnStats`):
+
+    pub fn render_column_card_rgba(col: &ColumnStats, icon: Option<&ColumnIcon>) -> anyhow::Result<(u32, u32, Vec<u8>)>;
     fn spread_labels(ys: &[f32], min_gap: f32, top: f32, bottom: f32) -> Vec<f32>;
     fn format_thousands(v: f64) -> String;
 
@@ -276,9 +317,9 @@ In `src/gui/live_layout.rs`:
 
 In `src/gui/column_share.rs`:
 
-    pub fn column_at(pos: egui::Pos2, rects: &[egui::Rect; 9]) -> Option<usize>;
-    pub struct ColumnCopyFeedback { /* column, born, thumbnail texture, ok */ }
+    pub struct CardCopy { /* column, born, thumbnail texture (None = failed) */ }
+    pub fn show(ui: &Ui, figure: &Response, layout: &LiveLayout, geometry: &LiveFigureGeometry, last: &mut Option<CardCopy>, copy: impl FnOnce(usize) -> anyhow::Result<(u32, u32, Vec<u8>)>);
 
-`src/gui/render.rs::render_live_figure(ui, Option<(TextureId, Vec2, &DataSetStats)>) -> Option<Response>` replaces `render_live_stats_table`: it draws figure and table and returns the figure's response.
+`src/gui/render.rs::render_live_figure(ui, Option<(TextureId, Vec2, &DataSetStats)>) -> Option<(Response, LiveLayout)>` replaces `render_live_stats_table`: it draws figure and table and returns the figure's response and the layout.
 
 Revision 2026-12-20: added M1b (embedded fonts) after the user chose them from samples, and recorded M2's result. `column_x_range` became a free function because both nine-box charts share it and it does not depend on the portraits.
