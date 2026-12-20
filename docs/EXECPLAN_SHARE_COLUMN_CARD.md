@@ -13,7 +13,7 @@ First, the statistics are not reliably visible. The table sits below the figure 
 
 Second, a cropped column says nothing about itself. Whoever receives the screenshot cannot tell that the red line is the median, that the box edges are Q1 and Q3, or that the whiskers end at the minimum and maximum, and the numbers under it carry no row names once cropped.
 
-After this change: (1) the whole statistics table is visible at every window size — the figure shrinks to make room, the table never scrolls away; (2) every idol column reads as one object — hovering anywhere on it (its box, its portrait, its table column) highlights the whole column, and a small copy icon on the portrait's corner, always faintly visible, brightens; (3) clicking the column copies a self-explanatory "share card" image of that one idol to the clipboard — portrait, column label, that column's box plot with 最大 / Q3 / 中央値 / Q1 / 最小 written next to the parts they name, 平均, and the run count — which the user pastes straight into X or Discord. The click's feedback (the icon turning into a ✓ and a toast showing a thumbnail of the copied card) teaches what the feature does on first use, without any explanatory text in the UI.
+After this change: (1) the whole statistics table is visible at every window size — the figure shrinks to make room, the table never scrolls away; (2) every idol column reads as one object — hovering anywhere on it (its box, its portrait, its table column) highlights the whole column, and a small copy icon on the portrait's corner, always faintly visible, brightens; (3) clicking the column copies a self-explanatory "share card" image of that one idol to the clipboard — portrait, column label, that column's box plot with 最大 / Q3 / 中央 / Q1 / 最小 written next to the parts they name, 平均, and the run count — which the user pastes straight into X or Discord. The click's feedback (the icon turning into a ✓ and a toast showing a thumbnail of the copied card) teaches what the feature does on first use, without any explanatory text in the UI.
 
 To see it working: build and launch the app, enable the live plot, open a session with data, resize the window as small as it goes and confirm the Q3 row stays on screen; hover a column and see it highlight; click it and paste into any image-accepting app (Paint, Discord) to see the card.
 
@@ -42,6 +42,10 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 
 
 ## Decision Log
+
+- Decision: the card labels the median 「中央」, not 「中央値」. (The M1 spike evidence below keeps the string it actually drew.)
+  Rationale: user direction.
+  Date/Author: 2026-12-20 / user.
 
 - Decision: the card's Japanese font is chosen at render time by checking for the font file, in the order Meiryo (`C:\Windows\Fonts\meiryo.ttc`) → Yu Gothic (`YuGothM.ttc`) → MS Gothic (`msgothic.ttc`), and passed to plotters as `FontFamily::Name("Meiryo" | "Yu Gothic" | "MS Gothic")`. If none exists, the card falls back to English labels (Max, Q3, Med, Q1, Min, Avg, "N runs") with `sans-serif`, so it stays readable rather than losing its labels. The choice lives in a pure function taking a file-exists predicate, so it is unit-testable.
   Rationale: M1 showed plotters (font-kit) silently substitutes `sans-serif` for a missing family name and then silently drops every Japanese glyph — no error, no placeholder box — so "ask for the name and hope" would produce label-less cards on a machine without the font. Meiryo first because its regular weight is the most legible of the three at card sizes (Yu Gothic's regular reads light/thin in the spike image); `src/gui/mod.rs::setup_fonts` checks the same three files.
@@ -75,7 +79,7 @@ To see it working: build and launch the app, enable the live plot, open a sessio
   Rationale: today the table has ten equal columns spanning the panel, so table column k is not under box k. Alignment is what makes "a column" one visual object from box to bottom row, and it lets one hit-test rect per column cover box, portrait and numbers.
   Date/Author: 2026-12-20 / agent.
 
-- Decision: the card uses full numbers with thousands separators (e.g. 1,199,234), not the table's `k` abbreviation; labels are Japanese (最大, Q3, 中央値, Q1, 最小, 平均) and the run count reads 「{n} 回」.
+- Decision: the card uses full numbers with thousands separators (e.g. 1,199,234), not the table's `k` abbreviation; labels are Japanese (最大, Q3, 中央, Q1, 最小, 平均) and the run count reads 「{n} 回」.
   Rationale: the card has room, and its purpose is to be informative to someone without the app. The app's user base reads Japanese; Q1/Q3 are kept in Latin because that is how the game community writes them.
   Date/Author: 2026-12-20 / agent.
 
@@ -150,7 +154,7 @@ Tests (pure): `layout_live_panel` keeps the table inside `avail` for a sweep of 
 
 ### Milestone 4 — the column share card
 
-Add `render_column_card_rgba(col: &ColumnStats, label: &str, stage: usize, icon: Option<&ColumnIcon>) -> Result<(u32, u32, Vec<u8>)>` in `src/analysis/charts.rs` (or a new `src/analysis/card.rs` if `charts.rs` passes 1,000 lines — it is at 980). Canvas about 640 × 480, white background. Layout, top-left to bottom-right: the portrait (if any) and the label `S2C3` in bold; under them, one box plot in the column's stage colour, drawn with the same element styles as the nine-box figure (`STAGE_COLORS`, `MEDIAN_COLOR`, `WHISKER_COLOR`) so a reader of both recognises it; to the right of the box, at the height of each element, its name and full value — 最大, Q3, 中央値, Q1, 最小 — each joined to its element by a short thin leader line; below, 平均 with its value and the run count 「{count} 回」.
+Add `render_column_card_rgba(col: &ColumnStats, label: &str, stage: usize, icon: Option<&ColumnIcon>) -> Result<(u32, u32, Vec<u8>)>` in `src/analysis/charts.rs` (or a new `src/analysis/card.rs` if `charts.rs` passes 1,000 lines — it is at 980). Canvas about 640 × 480, white background. Layout, top-left to bottom-right: the portrait (if any) and the label `S2C3` in bold; under them, one box plot in the column's stage colour, drawn with the same element styles as the nine-box figure (`STAGE_COLORS`, `MEDIAN_COLOR`, `WHISKER_COLOR`) so a reader of both recognises it; to the right of the box, at the height of each element, its name and full value — 最大, Q3, 中央, Q1, 最小 — each joined to its element by a short thin leader line; below, 平均 with its value and the run count 「{count} 回」.
 
 Labels can collide when values are close (for example Q1 and 最小 on a tight distribution). Put label placement in a pure function: `spread_labels(ys: &[f32], min_gap: f32, top: f32, bottom: f32) -> Vec<f32>` that keeps the input order, moves labels apart to at least `min_gap`, stays within `[top, bottom]`, and leaves already-separated labels exactly where they were. The leader line runs from the element's true y to the label's placed y. Number formatting `format_thousands(v: f64) -> String` (rounded, comma-separated) is also pure.
 
@@ -193,7 +197,7 @@ Manual, in the release build, with a session that has data and a `start_page.png
 1. With the live plot on, drag the window to its minimum size, then to a wide-and-short shape, then tall-and-narrow. Expected: the table's Q3 row is always visible and no scrollbar appears in the live panel; the figure shrinks instead.
 2. Table column k sits directly under box k and portrait k at every size.
 3. At rest, each portrait shows a faint copy icon at its corner. Hovering anywhere on a column (box area, portrait, its table cells) highlights the whole column top to bottom, brightens its icon, and shows a pointing-hand cursor. Moving to the next column moves the highlight.
-4. Left-clicking a column: the icon turns into a ✓ briefly and a thumbnail of the card appears with 「コピーしました」. Pasting into Paint or Discord shows the card: portrait, `S2C3`-style label, one box plot in the stage colour with 最大 / Q3 / 中央値 / Q1 / 最小 and their full values beside the parts, 平均 and 「N 回」 below; no overlapping labels.
+4. Left-clicking a column: the icon turns into a ✓ briefly and a thumbnail of the card appears with 「コピーしました」. Pasting into Paint or Discord shows the card: portrait, `S2C3`-style label, one box plot in the stage colour with 最大 / Q3 / 中央 / Q1 / 最小 and their full values beside the parts, 平均 and 「N 回」 below; no overlapping labels.
 5. Right-clicking the figure still copies the whole nine-column figure.
 6. A session without `start_page.png`: icons sit beside the text labels; cards render without a portrait.
 
