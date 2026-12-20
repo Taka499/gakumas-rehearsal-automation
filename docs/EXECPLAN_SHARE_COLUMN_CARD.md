@@ -21,7 +21,7 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 ## Progress
 
 - [x] (2026-12-20 09:26Z) Branch `feature/share-column-card` created from up-to-date `main` (f7849a5); plan drafted.
-- [x] (2026-12-20 10:05Z) M1 — spike: Japanese text renders in a plotters bitmap. Meiryo / Yu Gothic / MS Gothic draw Japanese by family name (regular and bold); `sans-serif` and any uninstalled family name draw the Latin text only and silently omit Japanese. Font choice for the card is therefore by file existence (see Decision Log). Spike test `analysis::charts::tests::japanese_text_renders_spike` kept (`#[ignore]`) until M4's tests replace it.
+- [x] (2026-12-20 09:43Z) M1 — spike: Japanese text renders in a plotters bitmap. Meiryo / Yu Gothic / MS Gothic draw Japanese by family name (regular and bold); `sans-serif` and any uninstalled family name draw the Latin text only and silently omit Japanese. Font choice for the card is therefore by file existence (see Decision Log). Spike test `analysis::charts::tests::japanese_text_renders_spike` kept (`#[ignore]`) until M4's tests replace it.
 - [ ] M2 — one shared column geometry for the live figure (render + hit-testing).
 - [ ] M3 — the statistics table is always fully visible.
 - [ ] M4 — the column share-card renderer.
