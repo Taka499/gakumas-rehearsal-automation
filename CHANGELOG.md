@@ -12,6 +12,27 @@ Format (per docs/EXECPLAN_CHANGELOG_AND_JP_NOTES.md):
 
 # 更新履歴 / Changelog
 
+## v0.13.0 — 2026-12-21
+
+アイドル1人分の成績を画像でコピーできるようになり、スコアの読み取りもより正確に、より速くなりました
+
+- ライブ分布で、アイドルの列をクリックすると、その1人分の成績カード（顔アイコン、箱ひげ図とスコア分布、最大・Q3・中央・Q1・最小・平均、回数 n）が画像としてクリップボードにコピーされます。X や Discord にそのまま貼り付けられます。グラフ全体のコピーは、これまでどおり右クリックです
+- ウィンドウの大きさに合わせてグラフが縮み、統計の表（Q3 の行まで）が常にすべて表示されるようになりました。表の各列は、グラフの箱の真下にそろいます
+- スコアの読み取りを、汎用OCR（Tesseract）から、このアプリ用に学習した専用モデルに切り替えました。100万を超えるスコアが重なって表示される場合も含めて、より正確に、より速く読み取れます
+- 以前のバージョンで作成された `tesseract` フォルダ（約70MB）は使われなくなりました。手動で削除して構いません
+- 実行回数が多いとき、画面の撮影がだんだん遅くなっていくのを改善しました
+- グラフの文字を、見やすいフォント（LINE Seed JP、IBM Plex Sans）に変更しました
+- グラフの顔アイコンが箱の中心から少し左にずれていたのを修正しました
+
+### English
+- Live panel: clicking an idol's column (box, portrait or table cells) copies a 640 px share card of that column to the clipboard: portrait, stage, run count, box plot with a histogram of the runs, and the six values by name. A copy mark on each label, a column highlight and a thumbnail of the copied card show it. Right-click still copies the whole figure.
+- The live panel no longer scrolls: figure and statistics table are fitted into it together (`live_layout.rs`), and table columns sit under their boxes.
+- Score OCR now uses two project-trained CRNNs (score row + stage total) embedded in the exe and run on the CPU with `tract-onnx`, replacing the bundled Tesseract CLI; readings still pass through the total-checksum reconciler. Offline replay over 6,182 rows: 0 flagged and 0 silently wrong (recorded Tesseract results: 186 flagged, 11 silently wrong); live: 1,800 rehearsals with a Tesseract shadow, 2 disagreements, both Tesseract's.
+- `resources/tesseract.zip` and its first-run extraction are gone; an existing `tesseract/` folder is unused and may be deleted by hand. Old `config.json` threshold/bonus fields are still accepted and ignored.
+- One borderless capture session per series instead of one per capture: offline, 60,000 captures stay at about 15 ms where they used to slow from 17 to 60 ms. A third-party hook in the process (seen with Teruten's `T_Prevent64.dll`) can still slow captures in long runs.
+- Charts are drawn with embedded LINE Seed JP and IBM Plex Sans (SIL OFL 1.1) instead of system fonts; portraits and labels are centred under their boxes in the live and combined charts.
+- Developer mode now opens the GUI (the legacy tray app needs `legacy_tray: true`), adds a 「ラベル修正を適用」 section on 設定, and records `logs/perf_monitor.csv`.
+
 ## v0.12.0 — 2026-09-24
 
 設定タブを追加し、読み込み待ちなどの待ち時間を画面から変更できるようにしました
