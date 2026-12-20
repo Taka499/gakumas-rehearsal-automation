@@ -32,8 +32,11 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 
 ## Surprises & Discoveries
 
-- Observation: plotters uses either system fonts (`ttf` feature) or registered ones (`ab_glyph`), never both, so embedding a font for the card switches all charts. Its `ab_glyph` backend also puts the baseline at half the font size, which draws text too high (about 4 px at size 22): axis numbers sat above their ticks and the column charts' table headings touched the top edge. `fonts::drop_px(family, px)` corrects it; every `draw_text` call and `y_label_offset` must add it, the card's included.
+- Observation: plotters uses either system fonts (`ttf` feature) or registered ones (`ab_glyph`), never both, so embedding a font for the card switches all charts. Its `ab_glyph` backend also puts the baseline at half the font size, which draws text too high (about 4 px at size 22): axis numbers sat above their ticks and the column charts' table headings touched the top edge. `fonts::drop_px(family, px)` corrects it; every `draw_text` call and `y_label_offset` must add it, the card's included. Text plotters places itself and offers no vertical offset for (captions, axis descriptions, x-axis numbers) stays uncorrected: it sits 2 to 6 px off in free space and touches nothing.
   Evidence: before/after renders from the ignored test `chart_kinds_preview`; `dropped_text_is_centred_in_its_line_box` fails with the correction set to 0.
+
+- Observation: guessed text widths do not survive a font change. The per-column chart started its run count a fixed 180 px from the right edge, so with the wider LINE Seed JP and `title_size` 40 (a `chart_config.json` setting) 「(n = 1000)」 ran off the canvas; its table headings and values were centred with half the font size per character. All three now anchor by measured width (`Pos::new(HPos::…)`). The card must do the same. Found by the Codex review of the branch.
+  Evidence: `column_chart_text_stays_placed_at_any_font_size` at sizes 20, 32 and 40 fails on the old code.
 
 - Observation: the portrait drift below is confirmed and fixed; the saved combined chart had it too, since it shares `draw_column_labels`. plotters' own plotting area is 100..1180, as computed.
   Evidence: `column_ranges_tile_the_plotting_area_plotters_uses` compares with `chart.plotting_area().get_pixel_range()` and fails with the old left edge of 80.

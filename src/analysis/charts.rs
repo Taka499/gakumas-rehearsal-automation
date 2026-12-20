@@ -85,9 +85,10 @@ pub fn generate_column_chart(
         .style(FontStyle::Bold);
     let title_y = 10 + fonts::drop_px(fonts::TEXT, config.font.title_size);
     title_area.draw_text(&title, &title_font.color(&BLACK), (20, title_y))?;
-    // Draw sample count on the right side (same style as title)
-    let sample_x = config.layout.chart_width as i32 - 180;
-    title_area.draw_text(&sample_count, &title_font.color(&BLACK), (sample_x, title_y))?;
+    // Draw sample count on the right side (same style and margin as title)
+    let sample_style = title_font.color(&BLACK).pos(Pos::new(HPos::Right, VPos::Top));
+    let sample_x = config.layout.chart_width as i32 - 20;
+    title_area.draw_text(&sample_count, &sample_style, (sample_x, title_y))?;
 
     // Draw statistics table at top
     draw_stats_table_top(&table_area, stats, config)?;
@@ -388,9 +389,7 @@ fn draw_stats_table_top(
         .into_font()
         .style(FontStyle::Bold);
 
-    // Estimate character width based on font size
-    let char_width = (config.font.table_header_size / 2) as i32;
-    let value_char_width = (config.font.table_value_size / 2) as i32;
+    let centered = Pos::new(HPos::Center, VPos::Top);
 
     for (i, (header, value)) in headers.iter().zip(values.iter()).enumerate() {
         let x_start = i as i32 * col_width;
@@ -414,8 +413,11 @@ fn draw_stats_table_top(
 
         // Draw header text (white, centered)
         let header_text_y = 5 + fonts::drop_px(fonts::TEXT, config.font.table_header_size);
-        let header_text_x = x_start + (col_width - header.len() as i32 * char_width) / 2;
-        area.draw_text(header, &header_font.color(&WHITE), (header_text_x, header_text_y))?;
+        area.draw_text(
+            header,
+            &header_font.color(&WHITE).pos(centered),
+            (x_start + col_width / 2, header_text_y),
+        )?;
 
         // Draw value background (white with border)
         area.draw(&Rectangle::new(
@@ -430,10 +432,13 @@ fn draw_stats_table_top(
         ))?;
 
         // Draw value text (centered)
-        let value_text_x = x_start + (col_width - value.len() as i32 * value_char_width) / 2;
         let value_text_y = header_height + (value_height - config.font.table_value_size as i32) / 2
             + fonts::drop_px(fonts::NUMBER, config.font.table_value_size);
-        area.draw_text(value, &value_font.color(&BLACK), (value_text_x, value_text_y))?;
+        area.draw_text(
+            value,
+            &value_font.color(&BLACK).pos(centered),
+            (x_start + col_width / 2, value_text_y),
+        )?;
     }
 
     Ok(())
@@ -972,6 +977,48 @@ mod tests {
             assert_eq!(px(right, mid), [255; 3], "right of portrait {k}");
             let (l, r) = column_x_range(k);
             assert!(((x + right) as f32 - (l + r)).abs() <= 2.0, "portrait {k} off centre");
+        }
+    }
+
+    #[test]
+    fn column_chart_text_stays_placed_at_any_font_size() {
+        let values = [468_813u32, 627_284, 860_894];
+        let rows: Vec<[[u32; 3]; 3]> = values.iter().map(|v| [[*v; 3]; 3]).collect();
+        let stats = DataSetStats::from_score_rows(&rows);
+        let dir = tempfile::tempdir().unwrap();
+        for size in [20u32, 32, 40] {
+            let mut config = ChartConfig::default();
+            config.font.title_size = size;
+            config.font.table_header_size = size;
+            config.font.table_value_size = size;
+            let path = dir.path().join(format!("{size}.png"));
+            generate_column_chart("S2C3", &values, &stats.columns[0], 1000, &path, &config).unwrap();
+            let img = image::open(&path).unwrap().to_rgb8();
+            // First and last x holding a pixel `is_ink` accepts, inside a rectangle.
+            let extent = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>, is_ink: fn(&[u8; 3]) -> bool| {
+                let hit: Vec<u32> =
+                    xs.filter(|x| ys.clone().any(|y| is_ink(&img.get_pixel(*x, y).0))).collect();
+                (hit[0], hit[hit.len() - 1])
+            };
+            let dark: fn(&[u8; 3]) -> bool = |p| p.iter().all(|c| *c < 100);
+            let white: fn(&[u8; 3]) -> bool = |p| p.iter().all(|c| *c > 240);
+
+            let (w, title_h) = (config.layout.chart_width, config.layout.title_height as u32);
+            let (_, right) = extent(w / 2..w, 0..title_h, dark);
+            assert!((w - 28..=w - 18).contains(&right), "size {size}: run count ends at {right} of {w}");
+
+            let header_h = config.layout.table_header_height as u32;
+            let table_h = config.layout.table_height as u32;
+            for i in 0..4 {
+                let cell = i * w / 4 + 3..(i + 1) * w / 4 - 3;
+                let middle = (cell.start + cell.end) as f32 / 2.0;
+                let header = extent(cell.clone(), title_h + 2..title_h + header_h - 2, white);
+                let value = extent(cell, title_h + header_h + 2..title_h + table_h - 2, dark);
+                for (what, (l, r)) in [("header", header), ("value", value)] {
+                    let off = (l + r) as f32 / 2.0 - middle;
+                    assert!(off.abs() <= 4.0, "size {size}: {what} {i} is {off} px off centre");
+                }
+            }
         }
     }
 
