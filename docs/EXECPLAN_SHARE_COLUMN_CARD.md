@@ -22,7 +22,8 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 
 - [x] (2026-12-20 09:26Z) Branch `feature/share-column-card` created from up-to-date `main` (f7849a5); plan drafted.
 - [x] (2026-12-20 09:43Z) M1 — spike: Japanese text renders in a plotters bitmap. Meiryo / Yu Gothic / MS Gothic draw Japanese by family name (regular and bold); `sans-serif` and any uninstalled family name draw the Latin text only and silently omit Japanese. Font choice for the card is therefore by file existence (see Decision Log). Spike test `analysis::charts::tests::japanese_text_renders_spike` kept (`#[ignore]`) until M4's tests replace it.
-- [ ] M2 — one shared column geometry for the live figure (render + hit-testing).
+- [x] (2026-12-20 12:07Z) M1b — chart fonts embedded (`src/analysis/fonts.rs`, `resources/fonts/`): LINE Seed JP for text, IBM Plex Sans for numbers, in every chart. The M1 spike test is gone; `analysis::fonts::tests` covers Japanese glyphs, digit widths and vertical centring.
+- [x] (2026-12-20 12:07Z) M2 — one shared column geometry (`column_x_range`, `live_figure_geometry` in `src/analysis/charts.rs`); portraits and labels centred under their boxes in the live and combined charts.
 - [ ] M3 — the statistics table is always fully visible.
 - [ ] M4 — the column share-card renderer.
 - [ ] M5 — column hover, copy icon, click-to-copy, ✓ + thumbnail feedback.
@@ -30,6 +31,12 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 
 
 ## Surprises & Discoveries
+
+- Observation: plotters uses either system fonts (`ttf` feature) or registered ones (`ab_glyph`), never both, so embedding a font for the card switches all charts. Its `ab_glyph` backend also puts the baseline at half the font size, which draws text too high (about 4 px at size 22): axis numbers sat above their ticks and the column charts' table headings touched the top edge. `fonts::drop_px(family, px)` corrects it; every `draw_text` call and `y_label_offset` must add it, the card's included.
+  Evidence: before/after renders from the ignored test `chart_kinds_preview`; `dropped_text_is_centred_in_its_line_box` fails with the correction set to 0.
+
+- Observation: the portrait drift below is confirmed and fixed; the saved combined chart had it too, since it shares `draw_column_labels`. plotters' own plotting area is 100..1180, as computed.
+  Evidence: `column_ranges_tile_the_plotting_area_plotters_uses` compares with `chart.plotting_area().get_pixel_range()` and fails with the old left edge of 80.
 
 - Observation: plotters never errors on text it cannot draw. With `FontFamily::SansSerif`, Japanese characters are simply omitted (no tofu boxes); an uninstalled family name (`"No Such Font Family"`) silently falls back to the same sans-serif and also omits Japanese. Consequence for tests: because missing glyphs leave blank space, an ink-presence check (dark pixels where a Japanese label should be) is a valid test that the font resolved.
   Evidence: spike `GAKUMAS_NO_MANIFEST=1 cargo test --bin gakumas-rehearsal-automation japanese_text_renders_spike -- --ignored --nocapture` printed `drawn` for all seven candidates (no errors); the PNG showed rows `sans-serif:    Q1 Q3 522` and `Not A Font:    Q1 Q3 522` with gaps where 最大 中央値 平均 … 回 should be, while Yu Gothic, Yu Gothic bold, Meiryo, Meiryo bold and MS Gothic rendered the full line.
@@ -47,7 +54,11 @@ To see it working: build and launch the app, enable the live plot, open a sessio
   Rationale: user direction.
   Date/Author: 2026-12-20 / user.
 
-- Decision: the card's Japanese font is chosen at render time by checking for the font file, in the order Meiryo (`C:\Windows\Fonts\meiryo.ttc`) → Yu Gothic (`YuGothM.ttc`) → MS Gothic (`msgothic.ttc`), and passed to plotters as `FontFamily::Name("Meiryo" | "Yu Gothic" | "MS Gothic")`. If none exists, the card falls back to English labels (Max, Q3, Med, Q1, Min, Avg, "N runs") with `sans-serif`, so it stays readable rather than losing its labels. The choice lives in a pure function taking a file-exists predicate, so it is unit-testable.
+- Decision: every chart, the card included, is drawn with fonts embedded in the executable: LINE Seed JP (Regular, Bold) for words and column labels, IBM Plex Sans (Medium, Bold) for score values, axis numbers and counts. Text that mixes both, such as `S2C3`, `Q3` or a title with a run count, stays in LINE Seed JP. This replaces the font-file check and the English fallback of the next entry.
+  Rationale: the user chose the pairing from rendered samples over IBM Plex Sans JP alone. LINE Seed JP's digits have unequal widths (0.466 em for 1, 0.725 em for 0) and no tabular-figure feature, so scores do not line up in it; IBM Plex Sans digits are all 0.6 em. gkms-memomemo uses the same Plex design (IBM Plex Sans JP). The Latin edition is used because numbers need no Japanese glyphs: 0.2 MB a file against 2.4 MB, about 7.8 MB in all. Both are under the SIL Open Font License 1.1; the release package ships the licence texts in `resources/fonts/`.
+  Date/Author: 2026-12-20 / user (pairing), agent (Latin edition).
+
+- Decision (superseded by the previous entry): the card's Japanese font is chosen at render time by checking for the font file, in the order Meiryo (`C:\Windows\Fonts\meiryo.ttc`) → Yu Gothic (`YuGothM.ttc`) → MS Gothic (`msgothic.ttc`), and passed to plotters as `FontFamily::Name("Meiryo" | "Yu Gothic" | "MS Gothic")`. If none exists, the card falls back to English labels (Max, Q3, Med, Q1, Min, Avg, "N runs") with `sans-serif`, so it stays readable rather than losing its labels. The choice lives in a pure function taking a file-exists predicate, so it is unit-testable.
   Rationale: M1 showed plotters (font-kit) silently substitutes `sans-serif` for a missing family name and then silently drops every Japanese glyph — no error, no placeholder box — so "ask for the name and hope" would produce label-less cards on a machine without the font. Meiryo first because its regular weight is the most legible of the three at card sizes (Yu Gothic's regular reads light/thin in the spike image); `src/gui/mod.rs::setup_fonts` checks the same three files.
   Date/Author: 2026-12-20 / agent.
 
@@ -133,6 +144,10 @@ The card draws Japanese labels with plotters, and today plotters only ever draws
 
 Add an `#[ignore]`d test in `src/analysis/charts.rs` (`japanese_text_renders_spike`) that draws 「最大 中央値 平均 522 回」 into a small `BitMapBackend` buffer once with `("sans-serif", 24)` and once with `(FontFamily::Name("Yu Gothic"), 24)` (then "Meiryo", "MS Gothic"), saves each to `$TMPDIR`, and asserts that the text area has dark pixels. Look at the PNGs. Record the working family name in the Decision Log. If no family name works, the fallback is plotters' `ab_glyph` feature with `plotters::style::register_font` fed the same `.ttc` bytes `setup_fonts` loads (`C:\Windows\Fonts\YuGothM.ttc`, `meiryo.ttc`, `msgothic.ttc`) — record that switch as a decision too. Result: a known-good way to draw Japanese in a bitmap, with evidence. Delete the spike test once M4's real tests cover Japanese rendering.
 
+### Milestone 1b — embedded chart fonts (done)
+
+Added after M1, when the user chose the fonts. `Cargo.toml` enables plotters' `ab_glyph` in place of `ttf`; `src/analysis/fonts.rs` embeds the four files of `resources/fonts/` (Git LFS) and registers them once per process; each public renderer calls `fonts::register()` first. Use `fonts::TEXT` and `fonts::NUMBER` as the family, never a literal name, and add `fonts::drop_px` to the y of any `draw_text`.
+
 ### Milestone 2 — one shared column geometry
 
 Rendering and hit-testing must agree exactly on where each column is, so the geometry must have one source. In `src/analysis/charts.rs` add a pure struct `LiveFigureGeometry` describing, in canvas pixels, the plotting area's x range (left, right), the label-strip top, each portrait's rect, and the canvas size, built by `live_figure_geometry(icons: Option<&ColumnIcons>) -> LiveFigureGeometry` from the same constants `render_live_box_plot_rgba` uses (`LIVE_PLOT_W`, `LIVE_PLOT_SPLIT_Y`, margin 20, y-label area 80, `label_strip_height`). Add `column_x_range(k) -> (f32, f32)` (column k spans `left + k·w/9 .. left + (k+1)·w/9`). Make `render_live_box_plot_rgba` and `draw_column_labels` take their positions from it instead of `chart_left = 80` / `chart_width = 1100`, which fixes the portrait drift recorded in Surprises (portraits move up to ~19 canvas px right, onto their boxes). Confirm the plotting-area claim by asserting, in a test, that `chart.plotting_area().get_pixel_range()` equals the geometry's x range.
@@ -148,7 +163,7 @@ Restructure the live panel in `src/gui/mod.rs` so nothing scrolls: remove the `S
 
 The figure is scaled to `min(avail.width / fig_w, (avail.height − table_height) / fig_h)`, centred horizontally; the table sits directly under the figure, using the figure's horizontal extent. `scale` maps canvas pixels to screen points (used by M5 hit-testing).
 
-Change `render_live_stats_table` to take the screen x ranges of the nine columns (from `LiveFigureGeometry::column_x_range` × `scale` + figure left) and the label column's range (figure left .. plotting-area left), and place cells in those ranges (`ui.put` per cell, or a Grid with per-column widths) instead of equal widths. The cell font shrinks with the column width so `1199k` fits: a pure `table_font_size(col_width: f32) -> f32` clamped to 11..=16. Below the size where even 11 px does not fit (panel minimum width is 380 px, so a column is about 380 × (1080/1200)/9 ≈ 38 px — check `1199k` at 11 px fits there), keep 11 and let the number clip rather than scroll; record what was measured.
+Change `render_live_stats_table` to take the screen x ranges of the nine columns (from `charts::column_x_range` × `scale` + figure left) and the label column's range (figure left .. plotting-area left), and place cells in those ranges (`ui.put` per cell, or a Grid with per-column widths) instead of equal widths. The cell font shrinks with the column width so `1199k` fits: a pure `table_font_size(col_width: f32) -> f32` clamped to 11..=16. Below the size where even 11 px does not fit (panel minimum width is 380 px, so a column is about 380 × (1080/1200)/9 ≈ 38 px — check `1199k` at 11 px fits there), keep 11 and let the number clip rather than scroll; record what was measured.
 
 Tests (pure): `layout_live_panel` keeps the table inside `avail` for a sweep of sizes including the window minimum (560 × 450 window → panel about 380 × 350); the figure never overlaps the table; `table_font_size` is monotonic and clamped. Manual: drag the window to its minimum and to a very wide/short shape — Q3 always visible, no scrollbar.
 
@@ -156,7 +171,7 @@ Tests (pure): `layout_live_panel` keeps the table inside `avail` for a sweep of 
 
 Add `render_column_card_rgba(col: &ColumnStats, label: &str, stage: usize, icon: Option<&ColumnIcon>) -> Result<(u32, u32, Vec<u8>)>` in `src/analysis/charts.rs` (or a new `src/analysis/card.rs` if `charts.rs` passes 1,000 lines — it is at 980). Canvas about 640 × 480, white background. Layout, top-left to bottom-right: the portrait (if any) and the label `S2C3` in bold; under them, one box plot in the column's stage colour, drawn with the same element styles as the nine-box figure (`STAGE_COLORS`, `MEDIAN_COLOR`, `WHISKER_COLOR`) so a reader of both recognises it; to the right of the box, at the height of each element, its name and full value — 最大, Q3, 中央, Q1, 最小 — each joined to its element by a short thin leader line; below, 平均 with its value and the run count 「{count} 回」.
 
-Labels can collide when values are close (for example Q1 and 最小 on a tight distribution). Put label placement in a pure function: `spread_labels(ys: &[f32], min_gap: f32, top: f32, bottom: f32) -> Vec<f32>` that keeps the input order, moves labels apart to at least `min_gap`, stays within `[top, bottom]`, and leaves already-separated labels exactly where they were. The leader line runs from the element's true y to the label's placed y. Number formatting `format_thousands(v: f64) -> String` (rounded, comma-separated) is also pure.
+Labels can collide when values are close (for example Q1 and 最小 on a tight distribution). Put label placement in a pure function: `spread_labels(ys: &[f32], min_gap: f32, top: f32, bottom: f32) -> Vec<f32>` that keeps the input order, moves labels apart to at least `min_gap`, stays within `[top, bottom]`, and leaves already-separated labels exactly where they were. The leader line runs from the element's true y to the label's placed y. Draw the names with `fonts::TEXT` and the values and run count with `fonts::NUMBER` (回 is Japanese, so it is drawn separately in `fonts::TEXT`). Number formatting `format_thousands(v: f64) -> String` (rounded, comma-separated) is also pure.
 
 Tests: `spread_labels` (no-op when separated; pushes apart a cluster; respects bounds; keeps order); `format_thousands` (0, 999, 1000, 1199234); the card renders at the expected size with and without a portrait; a pixel probe finds the median colour at the median's y in the box and dark label pixels to its right. Write one rendered card to `$TMPDIR` in an `#[ignore]`d test so a human can look at it; attach the observation to Artifacts.
 
@@ -182,7 +197,7 @@ Release-build the app (`scripts/build.ps1`) and hand it to the user for a real-U
 From `C:\Work\GitRepos\gakumas-rehearsal-automation` on branch `feature/share-column-card`:
 
     GAKUMAS_NO_MANIFEST=1 cargo test                                       # after each milestone; all pass
-    GAKUMAS_NO_MANIFEST=1 cargo test --bin gakumas-rehearsal-automation japanese_text_renders_spike -- --ignored --nocapture   # M1; prints the PNG path (std::env::temp_dir())
+    GAKUMAS_NO_MANIFEST=1 cargo test chart_kinds_preview -- --ignored --nocapture   # renders every chart kind; prints the folder
     powershell -ExecutionPolicy Bypass -File scripts/build.ps1             # M3, M5, M6 release builds
 
 Commit after each milestone's tests pass (small commits, `feat:` / `fix:` / `test:` / `docs:` prefixes, no attribution trailers). Update `Progress` with a timestamp (read the clock with `date -u`) at every stopping point.
@@ -226,13 +241,13 @@ M1 spike image (`japanese_text_spike.png`, 900 × 420, one row per candidate, 28
 
 ## Interfaces and Dependencies
 
-No new crates unless M1 forces enabling plotters' `ab_glyph` feature (a feature flag on the existing dependency, recorded as a decision if needed). At the end of the plan these exist:
+No new crates; plotters runs with `ab_glyph` in place of `ttf` (M1b). At the end of the plan these exist:
 
 In `src/analysis/charts.rs` (or `src/analysis/card.rs`):
 
-    pub struct LiveFigureGeometry { /* canvas size, plotting-area x range, label-strip top, portrait rects */ }
+    pub struct LiveFigureGeometry { pub width: u32, pub height: u32, pub portraits: Option<[(i32, i32, u32, u32); 9]> }
     pub fn live_figure_geometry(icons: Option<&ColumnIcons>) -> LiveFigureGeometry;
-    impl LiveFigureGeometry { pub fn column_x_range(&self, k: usize) -> (f32, f32); }
+    pub fn column_x_range(k: usize) -> (f32, f32);
     pub fn render_column_card_rgba(col: &ColumnStats, label: &str, stage: usize, icon: Option<&ColumnIcon>) -> anyhow::Result<(u32, u32, Vec<u8>)>;
     fn spread_labels(ys: &[f32], min_gap: f32, top: f32, bottom: f32) -> Vec<f32>;
     fn format_thousands(v: f64) -> String;
@@ -249,3 +264,5 @@ In `src/gui/column_share.rs`:
     pub struct ColumnCopyFeedback { /* column, born, thumbnail texture, ok */ }
 
 `src/gui/render.rs::render_live_stats_table` gains the column x ranges as a parameter.
+
+Revision 2026-12-20: added M1b (embedded fonts) after the user chose them from samples, and recorded M2's result. `column_x_range` became a free function because both nine-box charts share it and it does not depend on the portraits.
