@@ -1,8 +1,9 @@
 //! The share card: one idol column as an image that explains itself to someone
 //! who has never seen the app (docs/EXECPLAN_SHARE_COLUMN_CARD.md).
 //!
-//! Header: portrait, `S2C3`, run count. Below it the column's box plot, with the
-//! name and full value of each part beside it, and the average under a rule.
+//! The portrait stands right above the column's box plot, the run count at the top
+//! right. Beside the plot are the name and full value of each part, and the average
+//! under a rule.
 
 use super::charts::{draw_box, rgb_to_rgba, BoxStrokes, ColumnIcon, BOX_HALF_WIDTH, CAP_HALF_WIDTH};
 use super::fonts;
@@ -19,7 +20,7 @@ const MARGIN: i32 = 32;
 /// Header height without a portrait; with one, the portrait's height.
 const TEXT_HEADER_H: i32 = 56;
 /// From the header to the top of the box plot.
-const HEADER_GAP: i32 = 44;
+const HEADER_GAP: i32 = 20;
 const PLOT_H: i32 = 320;
 /// From the bottom of the box plot to the centre of the average's row; the rule
 /// is halfway.
@@ -29,6 +30,8 @@ const FOOTER_H: i32 = 48;
 
 /// Width of the area the box plot is drawn in; the box takes 70 % of it.
 const PLOT_W: i32 = 230;
+/// Centre of the box plot and of the portrait above it.
+const PLOT_CENTER_X: i32 = MARGIN + PLOT_W / 2;
 /// Left edge of the names; the values end at the right margin.
 const NAME_X: i32 = 330;
 
@@ -136,25 +139,25 @@ fn draw_column_box(
     ])
 }
 
-/// Portrait, column label and run count, vertically centred on `y`.
+/// Portrait above the box plot and run count at the right, vertically centred on
+/// `y`. Only a card without a portrait names its column (`S2C3`): nothing else
+/// would say whose scores these are.
 fn draw_header(
     root: &DrawingArea<BitMapBackend, Shift>,
     col: &ColumnStats,
     icon: Option<&ColumnIcon>,
     y: i32,
 ) -> Result<()> {
-    let mut x = MARGIN;
     if let Some((w, h, rgb)) = icon {
-        if let Some(el) =
-            BitMapElement::with_owned_buffer((x, y - *h as i32 / 2), (*w, *h), rgb.clone())
-        {
+        let corner = (PLOT_CENTER_X - *w as i32 / 2, y - *h as i32 / 2);
+        if let Some(el) = BitMapElement::with_owned_buffer(corner, (*w, *h), rgb.clone()) {
             root.draw(&el)?;
         }
-        x += *w as i32 + 20;
+    } else {
+        let label = format!("S{}C{}", col.stage, col.criterion);
+        let font = (fonts::TEXT, LABEL_PX, FontStyle::Bold);
+        draw_text(root, &label, font, HPos::Center, (PLOT_CENTER_X, y))?;
     }
-    let label = format!("S{}C{}", col.stage, col.criterion);
-    let bold = FontStyle::Bold;
-    draw_text(root, &label, (fonts::TEXT, LABEL_PX, bold), HPos::Left, (x, y))?;
 
     let count = format!("n={}", format_thousands(col.count as f64));
     let count_style = (fonts::NUMBER, COUNT_PX, FontStyle::Normal);
@@ -371,32 +374,51 @@ mod tests {
         for v in [col.max as f64, col.quartile_3, col.median, col.quartile_1, col.min as f64] {
             assert!(near(box_right + 20, y_of(v), LEADER_COLOR), "no leader at {v}");
         }
-        let off_centre = MARGIN + PLOT_W / 2 + 40;
+        let off_centre = PLOT_CENTER_X + 40;
         assert!(near(off_centre, y_of(col.median), MEDIAN_COLOR), "median line");
         let green = STAGE_COLORS[1];
         for v in [col.quartile_3, col.quartile_1] {
             assert!(near(off_centre, y_of(v), green), "box edge at {v}");
         }
-        assert!(near(MARGIN + PLOT_W / 2 + 30, y_of(col.max as f64), WHISKER_COLOR), "cap");
+        assert!(near(PLOT_CENTER_X + 30, y_of(col.max as f64), WHISKER_COLOR), "cap");
     }
 
     #[test]
-    fn header_holds_portrait_label_and_run_count() {
+    fn header_has_the_portrait_or_else_the_label_above_the_box_and_the_run_count() {
         let col = column(&[500_000; 1234]);
-        let icon = portrait();
-        let (w, _, rgba) = render_column_card_rgba(&col, Some(&icon)).unwrap();
-        let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
-        let px = |x: i32, y: i32| rgb[((y * w as i32 + x) * 3) as usize..][..3].to_vec();
-        let (right, bottom) = (MARGIN + icon.0 as i32 - 1, MARGIN + icon.1 as i32 - 1);
-        assert_eq!((px(MARGIN, MARGIN), px(right, bottom)), (vec![10, 90, 200], vec![10, 90, 200]));
-        assert_eq!((px(MARGIN - 1, MARGIN), px(right + 1, bottom)), (vec![255; 3], vec![255; 3]));
+        let w = CARD_W as i32;
+        let rgb = |icon: Option<&ColumnIcon>| -> Vec<u8> {
+            let (_, _, rgba) = render_column_card_rgba(&col, icon).unwrap();
+            rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect()
+        };
+        let count_font = (fonts::NUMBER, COUNT_PX, FontStyle::Normal);
+        let label_font = (fonts::TEXT, LABEL_PX, FontStyle::Bold);
 
-        let ys = (MARGIN, bottom);
-        let label = ink(&rgb, w as i32, (right + 2, 320), ys);
-        assert!(label == shape_alone("S2C3", (fonts::TEXT, LABEL_PX, FontStyle::Bold)), "label");
-        let count = ink(&rgb, w as i32, (330, w as i32), ys);
-        let font = (fonts::NUMBER, COUNT_PX, FontStyle::Normal);
-        assert!(count == shape_alone("n=1,234", font), "count");
+        let icon = portrait();
+        let card = rgb(Some(&icon));
+        let px = |x: i32, y: i32| card[((y * w + x) * 3) as usize..][..3].to_vec();
+        // Centred on the box, whole, and with no text beside it.
+        let left = PLOT_CENTER_X - icon.0 as i32 / 2;
+        let (right, bottom) = (left + icon.0 as i32, MARGIN + icon.1 as i32);
+        for (x, y) in [(left, MARGIN), (right - 1, bottom - 1)] {
+            assert_eq!(px(x, y), [10, 90, 200], "portrait at {x},{y}");
+        }
+        for y in MARGIN..bottom {
+            for x in (0..left).chain(right..NAME_X) {
+                assert_eq!(px(x, y), [255; 3], "beside the portrait at {x},{y}");
+            }
+        }
+        let count = ink(&card, w, (NAME_X, w), (MARGIN, bottom));
+        assert!(count == shape_alone("n=1,234", count_font), "count");
+
+        let card = rgb(None);
+        let ys = (MARGIN, MARGIN + TEXT_HEADER_H);
+        let count = ink(&card, w, (NAME_X, w), ys);
+        assert!(count == shape_alone("n=1,234", count_font), "count without portrait");
+        assert!(ink(&card, w, (0, NAME_X), ys) == shape_alone("S2C3", label_font), "label");
+        let inked = |x: &i32| (ys.0..ys.1).any(|y| card[((y * w + x) * 3) as usize] < 110);
+        let (l, r) = ((0..NAME_X).find(inked).unwrap(), (0..NAME_X).rev().find(inked).unwrap());
+        assert!(((l + r) / 2 - PLOT_CENTER_X).abs() <= 3, "label spans {l}..{r}");
     }
 
     #[test]

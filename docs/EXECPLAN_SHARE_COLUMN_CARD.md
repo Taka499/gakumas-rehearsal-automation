@@ -60,6 +60,10 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 
 ## Decision Log
 
+- Decision: the card has no `S2C3` title; the portrait stands centred right above the box plot, and `n=…` stays at the top right. A card without a portrait (a session without `start_page.png`) keeps the label in the portrait's place. This replaces the header of the older card-layout entry.
+  Rationale: user direction (issue #12): the portrait says whose scores these are, as it does in the figure. The label stays where there is no portrait because nothing else would say it (agent).
+  Date/Author: 2026-12-21 / user, fallback agent.
+
 - Decision: the card shows the run count as `n=522`, not 「522 回」, all of it in `fonts::NUMBER`. Where an older entry or milestone text says 「回」, this one holds.
   Rationale: user direction after trying the card in the real app (issue #11).
   Date/Author: 2026-12-21 / user.
@@ -252,7 +256,7 @@ Manual, in the release build, with a session that has data and a `start_page.png
 1. With the live plot on, drag the window to its minimum size, then to a wide-and-short shape, then tall-and-narrow. Expected: the table's Q3 row is always visible and no scrollbar appears in the live panel; the figure shrinks instead.
 2. Table column k sits directly under box k and portrait k at every size.
 3. At rest, each portrait shows a faint copy icon at its corner. Hovering anywhere on a column (box area, portrait, its table cells) highlights the whole column top to bottom, brightens its icon, and shows a pointing-hand cursor. Moving to the next column moves the highlight.
-4. Left-clicking a column: the icon turns into a ✓ briefly and a thumbnail of the card appears with 「コピーしました」. Pasting into Paint or Discord shows the card: portrait, `S2C3`-style label, one box plot in the stage colour with 最大 / Q3 / 中央 / Q1 / 最小 and their full values beside the parts, 平均 below them and `n=N` at the top right; no overlapping labels.
+4. Left-clicking a column: the icon turns into a ✓ briefly and a thumbnail of the card appears with 「コピーしました」. Pasting into Paint or Discord shows the card: the portrait right above one box plot in the stage colour with 最大 / Q3 / 中央 / Q1 / 最小 and their full values beside the parts, 平均 below them and `n=N` at the top right; no overlapping labels.
 5. Right-clicking the figure still copies the whole nine-column figure.
 6. A session without `start_page.png`: icons sit beside the text labels; cards render without a portrait.
 
@@ -276,7 +280,7 @@ M1 spike image (`japanese_text_spike.png`, 900 × 420, one row per candidate, 28
     MS Gothic:       最大 中央値 平均 Q1 Q3 522 回   (monospaced, bitmap-like)
     Not A Font:      Q1 Q3 522                      <- silent fallback, Japanese omitted
 
-Cards as rendered by the ignored test `analysis::card::tests::card_preview` (written to the temp directory): portrait, `S2C3` and `n=522` on top; the box plot on the left in the stage's colour; 最大, Q3, 中央, Q1, 最小 and 平均 with full values in one column on the right, each of the first five joined to its part by a thin line. Where four values coincide, their rows fan out from the one point.
+Cards as rendered by the ignored test `analysis::card::tests::card_preview` (written to the temp directory): `n=522` at the top right; on the left the portrait (or `S2C3` where there is none) right above the box plot in the stage's colour; 最大, Q3, 中央, Q1, 最小 and 平均 with full values in one column on the right, each of the first five joined to its part by a thin line. Where four values coincide, their rows fan out from the one point.
 
 CHANGELOG text for the next release:
 
