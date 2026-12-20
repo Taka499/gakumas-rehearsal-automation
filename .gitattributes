@@ -2,6 +2,8 @@ resources/*.zip filter=lfs diff=lfs merge=lfs -text
 resources/guide/*.png filter=lfs diff=lfs merge=lfs -text
 # OCR models (docs/EXECPLAN_CUSTOM_OCR_MODEL.md D5), embedded via include_bytes!.
 resources/model/*.onnx filter=lfs diff=lfs merge=lfs -text
+# Chart fonts, embedded via include_bytes! (src/analysis/fonts.rs).
+resources/fonts/*.ttf filter=lfs diff=lfs merge=lfs -text
 tests/fixtures/overlap_samples/*.png filter=lfs diff=lfs merge=lfs -text
 tests/fixtures/score_retry_samples/*.png filter=lfs diff=lfs merge=lfs -text
 tests/fixtures/shrink_to_fit_samples/*.png filter=lfs diff=lfs merge=lfs -text

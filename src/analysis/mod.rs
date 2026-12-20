@@ -11,6 +11,7 @@ pub mod charts;
 pub mod config;
 pub mod csv_reader;
 pub mod export;
+pub mod fonts;
 pub mod statistics;
 
 pub use config::ChartConfig;

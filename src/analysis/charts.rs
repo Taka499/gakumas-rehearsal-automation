@@ -5,6 +5,7 @@
 
 use super::config::ChartConfig;
 use super::csv_reader::DataSet;
+use super::fonts;
 use super::statistics::ColumnStats;
 use anyhow::{Context, Result};
 use plotters::prelude::*;
@@ -62,6 +63,7 @@ pub fn generate_column_chart(
     output_path: &Path,
     config: &ChartConfig,
 ) -> Result<()> {
+    fonts::register()?;
     let root = BitMapBackend::new(
         output_path,
         (config.layout.chart_width, config.layout.chart_height),
@@ -77,13 +79,14 @@ pub fn generate_column_chart(
     // Draw title with sample count
     let title = format!("{} Distribution", column_name);
     let sample_count = format!("(n = {})", total_runs);
-    let title_font = ("sans-serif", config.font.title_size)
+    let title_font = (fonts::TEXT, config.font.title_size)
         .into_font()
         .style(FontStyle::Bold);
-    title_area.draw_text(&title, &title_font.color(&BLACK), (20, 10))?;
+    let title_y = 10 + fonts::drop_px(fonts::TEXT, config.font.title_size);
+    title_area.draw_text(&title, &title_font.color(&BLACK), (20, title_y))?;
     // Draw sample count on the right side (same style as title)
     let sample_x = config.layout.chart_width as i32 - 180;
-    title_area.draw_text(&sample_count, &title_font.color(&BLACK), (sample_x, 10))?;
+    title_area.draw_text(&sample_count, &title_font.color(&BLACK), (sample_x, title_y))?;
 
     // Draw statistics table at top
     draw_stats_table_top(&table_area, stats, config)?;
@@ -146,7 +149,7 @@ fn draw_box_plot(
     let mut chart = ChartBuilder::on(area)
         .caption(
             "Box Plot",
-            ("sans-serif", config.font.box_plot_caption_size),
+            (fonts::TEXT, config.font.box_plot_caption_size),
         )
         .margin(15)
         .x_label_area_size(30)
@@ -159,6 +162,9 @@ fn draw_box_plot(
         .disable_x_mesh()
         .disable_x_axis()
         .y_desc("Score")
+        .label_style((fonts::NUMBER, 12))
+        .y_label_offset(fonts::drop_px(fonts::NUMBER, 12))
+        .axis_desc_style((fonts::TEXT, 12))
         .y_label_formatter(&|y| format!("{:.0}", y))
         .light_line_style(grid_color)
         .bold_line_style(grid_color.mix(0.8))
@@ -286,6 +292,9 @@ fn draw_histogram(
         .configure_mesh()
         .x_desc("Score")
         .y_desc("Count")
+        .label_style((fonts::NUMBER, 12))
+        .y_label_offset(fonts::drop_px(fonts::NUMBER, 12))
+        .axis_desc_style((fonts::TEXT, 12))
         .x_label_formatter(&|x| format!("{:.0}", x))
         .light_line_style(grid_color)
         .bold_line_style(grid_color.mix(0.8))
@@ -332,8 +341,8 @@ fn draw_histogram(
     // Legend text
     area.draw_text(
         &legend_text,
-        &("sans-serif", config.font.legend_size).into_font().color(&BLACK),
-        (legend_x + 25, legend_y),
+        &(fonts::TEXT, config.font.legend_size).into_font().color(&BLACK),
+        (legend_x + 25, legend_y + fonts::drop_px(fonts::TEXT, config.font.legend_size)),
     )?;
 
     Ok(())
@@ -371,10 +380,10 @@ fn draw_stats_table_top(
         format!("{}", stats.max),
     ];
 
-    let header_font = ("sans-serif", config.font.table_header_size)
+    let header_font = (fonts::TEXT, config.font.table_header_size)
         .into_font()
         .style(FontStyle::Bold);
-    let value_font = ("sans-serif", config.font.table_value_size)
+    let value_font = (fonts::NUMBER, config.font.table_value_size)
         .into_font()
         .style(FontStyle::Bold);
 
@@ -403,8 +412,9 @@ fn draw_stats_table_top(
         }
 
         // Draw header text (white, centered)
+        let header_text_y = 5 + fonts::drop_px(fonts::TEXT, config.font.table_header_size);
         let header_text_x = x_start + (col_width - header.len() as i32 * char_width) / 2;
-        area.draw_text(header, &header_font.color(&WHITE), (header_text_x, 5))?;
+        area.draw_text(header, &header_font.color(&WHITE), (header_text_x, header_text_y))?;
 
         // Draw value background (white with border)
         area.draw(&Rectangle::new(
@@ -420,7 +430,8 @@ fn draw_stats_table_top(
 
         // Draw value text (centered)
         let value_text_x = x_start + (col_width - value.len() as i32 * value_char_width) / 2;
-        let value_text_y = header_height + (value_height - config.font.table_value_size as i32) / 2;
+        let value_text_y = header_height + (value_height - config.font.table_value_size as i32) / 2
+            + fonts::drop_px(fonts::NUMBER, config.font.table_value_size);
         area.draw_text(value, &value_font.color(&BLACK), (value_text_x, value_text_y))?;
     }
 
@@ -628,9 +639,13 @@ where
         let center_x = chart_left + (idx as i32 * chart_width / 9) + (box_width as i32 / 2);
         match icons {
             None => {
-                let font = ("sans-serif", text_only_px, text_only_style).into_font();
+                let font = (fonts::TEXT, text_only_px, text_only_style).into_font();
                 lower
-                    .draw_text(label, &font.color(&BLACK), (center_x + text_only_dx, text_only_y))
+                    .draw_text(
+                        label,
+                        &font.color(&BLACK),
+                        (center_x + text_only_dx, text_only_y + fonts::drop_px(fonts::TEXT, text_only_px)),
+                    )
                     .map_err(|e| anyhow::anyhow!("label draw failed: {}", e))?;
             }
             Some(ic) => {
@@ -647,8 +662,10 @@ where
                 }
                 // ~0.55em per glyph for a 4-char bold label; centre under the icon.
                 let text_dx = -((text_px as f32 * 4.0 * 0.55 / 2.0) as i32);
-                let text_y = ICON_STRIP_PAD * 2 + ic.max_height() as i32;
-                let font = ("sans-serif", text_px, FontStyle::Bold).into_font();
+                let text_y = ICON_STRIP_PAD * 2
+                    + ic.max_height() as i32
+                    + fonts::drop_px(fonts::TEXT, text_px);
+                let font = (fonts::TEXT, text_px, FontStyle::Bold).into_font();
                 lower
                     .draw_text(label, &font.color(&BLACK), (center_x + text_dx, text_y))
                     .map_err(|e| anyhow::anyhow!("label draw failed: {}", e))?;
@@ -667,6 +684,7 @@ pub fn generate_combined_box_plot(
     _config: &ChartConfig, // Reserved for future use
     icons: Option<&ColumnIcons>,
 ) -> Result<()> {
+    fonts::register()?;
     // 650 px of chart + a label strip (50 px text-only; taller with portraits).
     let strip_h = label_strip_height(icons, 50, COMBINED_ICON_TEXT_PX);
     let root = BitMapBackend::new(output_path, (1200, 650 + strip_h)).into_drawing_area();
@@ -697,7 +715,7 @@ pub fn generate_combined_box_plot(
     let (upper, lower) = root.split_vertically(650);
 
     let mut chart = ChartBuilder::on(&upper)
-        .caption(&title, ("sans-serif", 24))
+        .caption(&title, (fonts::TEXT, 24))
         .margin(20)
         .x_label_area_size(10)
         .y_label_area_size(80)
@@ -709,6 +727,9 @@ pub fn generate_combined_box_plot(
         .disable_x_mesh()
         .disable_x_axis()
         .y_desc("Score")
+        .label_style((fonts::NUMBER, 12))
+        .y_label_offset(fonts::drop_px(fonts::NUMBER, 12))
+        .axis_desc_style((fonts::TEXT, 12))
         .y_label_formatter(&|y| format!("{:.0}", y))
         .draw()
         .context("Failed to draw mesh")?;
@@ -761,6 +782,7 @@ pub fn render_live_box_plot_rgba(
     stats: &super::statistics::DataSetStats,
     icons: Option<&ColumnIcons>,
 ) -> Result<(u32, u32, Vec<u8>)> {
+    fonts::register()?;
     // Text-only keeps today's 620 px canvas; with portraits the label strip grows.
     let strip_h = label_strip_height(icons, LIVE_PLOT_H - LIVE_PLOT_SPLIT_Y, LIVE_ICON_TEXT_PX);
     let plot_h = LIVE_PLOT_SPLIT_Y + strip_h;
@@ -797,8 +819,9 @@ pub fn render_live_box_plot_rgba(
             .disable_x_mesh()
             .disable_x_axis()
             .y_desc("Score")
-            .axis_desc_style(("sans-serif", 22))
-            .label_style(("sans-serif", 22))
+            .axis_desc_style((fonts::TEXT, 22))
+            .label_style((fonts::NUMBER, 22))
+            .y_label_offset(fonts::drop_px(fonts::NUMBER, 22))
             .y_label_formatter(&|y| {
                 if *y >= 1000.0 {
                     format!("{}k", (y / 1000.0).round() as i64)
@@ -978,42 +1001,36 @@ mod tests {
         assert!(counts.is_empty());
     }
 
-    /// M1 spike (docs/EXECPLAN_SHARE_COLUMN_CARD.md): which font specification
-    /// draws Japanese in a plotters bitmap? One row per candidate; a human looks
-    /// at the PNG (missing glyphs draw as empty boxes, which also count as dark
-    /// pixels). Written to `std::env::temp_dir()`. Delete once M4's card tests
-    /// cover Japanese rendering.
+    // Eyeball preview of every chart kind (fonts, spacing), written to
+    // `<temp dir>/chart_preview_*.png`. Run with:
+    // GAKUMAS_NO_MANIFEST=1 cargo test chart_kinds_preview -- --ignored
     #[test]
     #[ignore]
-    fn japanese_text_renders_spike() {
-        let candidates: [(&str, FontFamily, FontStyle); 7] = [
-            ("sans-serif", FontFamily::SansSerif, FontStyle::Normal),
-            ("Yu Gothic", FontFamily::Name("Yu Gothic"), FontStyle::Normal),
-            ("Yu Gothic bold", FontFamily::Name("Yu Gothic"), FontStyle::Bold),
-            ("Meiryo", FontFamily::Name("Meiryo"), FontStyle::Normal),
-            ("Meiryo bold", FontFamily::Name("Meiryo"), FontStyle::Bold),
-            ("MS Gothic", FontFamily::Name("MS Gothic"), FontStyle::Normal),
-            ("Not A Font", FontFamily::Name("No Such Font Family"), FontStyle::Normal),
-        ];
-        let (w, row_h) = (900u32, 60u32);
-        let h = row_h * candidates.len() as u32;
-        let mut rgb = vec![0u8; (w * h * 3) as usize];
-        {
-            let root = BitMapBackend::with_buffer(&mut rgb, (w, h)).into_drawing_area();
-            root.fill(&WHITE).unwrap();
-            for (i, (name, family, fstyle)) in candidates.iter().enumerate() {
-                let y = (i as u32 * row_h + 15) as i32;
-                let style = (family.clone(), 28, *fstyle).into_font().color(&BLACK);
-                let text = format!("{name}: 最大 中央値 平均 Q1 Q3 522 回");
-                match root.draw_text(&text, &style, (10, y)) {
-                    Ok(()) => println!("{name}: drawn"),
-                    Err(e) => println!("{name}: draw error: {e}"),
-                }
-            }
-            root.present().unwrap();
-        }
-        let out = std::env::temp_dir().join("japanese_text_spike.png");
-        image::RgbImage::from_raw(w, h, rgb).unwrap().save(&out).unwrap();
-        println!("wrote {}", out.display());
+    fn chart_kinds_preview() {
+        let rows: Vec<[[u32; 3]; 3]> = (0..60u32)
+            .map(|i| {
+                std::array::from_fn(|s| {
+                    std::array::from_fn(|c| {
+                        let k = (s * 3 + c) as u32;
+                        116_308 + k * 70_000 + (i * 7_919 + k * 1_311) % 400_000
+                    })
+                })
+            })
+            .collect();
+        let stats = DataSetStats::from_score_rows(&rows);
+        let dir = std::env::temp_dir();
+        let icons = fake_icons();
+        let (w, h, rgba) = render_live_box_plot_rgba(&stats, Some(&icons)).unwrap();
+        image::RgbaImage::from_raw(w, h, rgba)
+            .unwrap()
+            .save(dir.join("chart_preview_live.png"))
+            .unwrap();
+        let config = ChartConfig::default();
+        let combined = dir.join("chart_preview_combined.png");
+        generate_combined_box_plot(&stats, &combined, &config, Some(&icons)).unwrap();
+        let values: Vec<u32> = rows.iter().map(|r| r[1][2]).collect();
+        let column = dir.join("chart_preview_column.png");
+        generate_column_chart("S2C3", &values, &stats.columns[5], 60, &column, &config).unwrap();
+        println!("wrote {}", dir.display());
     }
 }
