@@ -60,6 +60,10 @@ To see it working: build and launch the app, enable the live plot, open a sessio
 
 ## Decision Log
 
+- Decision: beside its box plot the card has a histogram of the column's runs on the same vertical scale, and the plot is 460 px high instead of 320. The box is 60 px wide to make room; bars level with the box (middle between Q1 and Q3) are darker; the number of bars is the square root of the run count, 5 to 26. `LiveChartCache` keeps the included runs for it.
+  Rationale: the user found the box plot "squeezed with fixed height, losing the information": each card fits its lowest to highest score into the plot, so in a real 770-run session the box covers only 18 to 26 % of it, and nothing shows where the runs gather. The user chose this from rendered mock-ups over a taller box alone and a histogram above a sideways box (issue #14). Cards still have a scale each, so their shapes do not compare between idols; the numbers do.
+  Date/Author: 2026-12-21 / user (layout), agent (bar count, shading).
+
 - Decision: the card's header is the portrait, then the stage in Japanese (`ステージ2`), then `n=…` at the right. The `C` number is not shown, with or without a portrait.
   Rationale: user direction after trying an alternative in the app, the portrait centred above the box with `S2` at the top left (commits 1efe58e and 6416443, undone). Consequence: without a portrait, the three cards of a stage carry nothing that tells them apart.
   Date/Author: 2026-12-21 / user.
@@ -256,7 +260,7 @@ Manual, in the release build, with a session that has data and a `start_page.png
 1. With the live plot on, drag the window to its minimum size, then to a wide-and-short shape, then tall-and-narrow. Expected: the table's Q3 row is always visible and no scrollbar appears in the live panel; the figure shrinks instead.
 2. Table column k sits directly under box k and portrait k at every size.
 3. At rest, each portrait shows a faint copy icon at its corner. Hovering anywhere on a column (box area, portrait, its table cells) highlights the whole column top to bottom, brightens its icon, and shows a pointing-hand cursor. Moving to the next column moves the highlight.
-4. Left-clicking a column: the icon turns into a ✓ briefly and a thumbnail of the card appears with 「コピーしました」. Pasting into Paint or Discord shows the card: portrait, `ステージ2`-style label, one box plot in the stage colour with 最大 / Q3 / 中央 / Q1 / 最小 and their full values beside the parts, 平均 below them and `n=N` at the top right; no overlapping labels.
+4. Left-clicking a column: the icon turns into a ✓ briefly and a thumbnail of the card appears with 「コピーしました」. Pasting into Paint or Discord shows the card: portrait, `ステージ2`-style label, one box plot with its histogram in the stage colour with 最大 / Q3 / 中央 / Q1 / 最小 and their full values beside the parts, 平均 below them and `n=N` at the top right; no overlapping labels.
 5. Right-clicking the figure still copies the whole nine-column figure.
 6. A session without `start_page.png`: icons sit beside the text labels; cards render without a portrait.
 
@@ -280,13 +284,13 @@ M1 spike image (`japanese_text_spike.png`, 900 × 420, one row per candidate, 28
     MS Gothic:       最大 中央値 平均 Q1 Q3 522 回   (monospaced, bitmap-like)
     Not A Font:      Q1 Q3 522                      <- silent fallback, Japanese omitted
 
-Cards as rendered by the ignored test `analysis::card::tests::card_preview` (written to the temp directory): the portrait, `ステージ2` and `n=522` on top; the box plot on the left in the stage's colour; 最大, Q3, 中央, Q1, 最小 and 平均 with full values in one column on the right, each of the first five joined to its part by a thin line. Where four values coincide, their rows fan out from the one point.
+Cards as rendered by the ignored test `analysis::card::tests::card_preview` (written to the temp directory): the portrait, `ステージ2` and `n=522` on top; the box plot with the histogram beside it on the left in the stage's colour; 最大, Q3, 中央, Q1, 最小 and 平均 with full values in one column on the right, each of the first five joined to its part by a thin line. Where four values coincide, their rows fan out from the one point.
 
 CHANGELOG text for the next release:
 
     ライブ分布からアイドル1人分の成績を画像でコピーできるようになり、統計の表が常にすべて表示されるようになりました
 
-    - ライブ分布で、アイドルの列をクリックすると、その1人分の成績カード（顔アイコン、箱ひげ図、最大・Q3・中央・Q1・最小・平均、回数 n）が画像としてクリップボードにコピーされます。X や Discord にそのまま貼り付けられます
+    - ライブ分布で、アイドルの列をクリックすると、その1人分の成績カード（顔アイコン、箱ひげ図とスコア分布、最大・Q3・中央・Q1・最小・平均、回数 n）が画像としてクリップボードにコピーされます。X や Discord にそのまま貼り付けられます
     - グラフ全体のコピーは、これまでどおり右クリックです
     - ウィンドウの大きさに合わせてグラフが縮み、統計の表（Q3 の行まで）が常に表示されるようになりました。表の各列は、グラフの箱の真下にそろいます
     - グラフの文字を、見やすいフォント（LINE Seed JP、IBM Plex Sans）に変更しました
@@ -313,7 +317,7 @@ In `src/analysis/charts.rs`:
 
 In `src/analysis/card.rs` (label and stage colour come from `ColumnStats`):
 
-    pub fn render_column_card_rgba(col: &ColumnStats, icon: Option<&ColumnIcon>) -> anyhow::Result<(u32, u32, Vec<u8>)>;
+    pub fn render_column_card_rgba(col: &ColumnStats, scores: &[u32], icon: Option<&ColumnIcon>) -> anyhow::Result<(u32, u32, Vec<u8>)>;
     fn spread_labels(ys: &[f32], min_gap: f32, top: f32, bottom: f32) -> Vec<f32>;
     fn format_thousands(v: f64) -> String;
 

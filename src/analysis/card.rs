@@ -1,10 +1,13 @@
 //! The share card: one idol column as an image that explains itself to someone
 //! who has never seen the app (docs/EXECPLAN_SHARE_COLUMN_CARD.md).
 //!
-//! Header: portrait, stage (`ステージ2`), run count. Below it the column's box plot, with the
-//! name and full value of each part beside it, and the average under a rule.
+//! Header: portrait, stage (`ステージ2`), run count. Below it the column's box plot
+//! and a histogram of its runs on one scale, the name and full value of each part
+//! beside them, and the average under a rule.
 
-use super::charts::{draw_box, rgb_to_rgba, BoxStrokes, ColumnIcon, BOX_HALF_WIDTH, CAP_HALF_WIDTH};
+use super::charts::{
+    draw_box, rgb_to_rgba, BoxStrokes, ColumnIcon, BOX_HALF_WIDTH, CAP_HALF_WIDTH, STAGE_COLORS,
+};
 use super::fonts;
 use super::statistics::ColumnStats;
 use anyhow::{Context, Result};
@@ -20,15 +23,22 @@ const MARGIN: i32 = 32;
 const TEXT_HEADER_H: i32 = 56;
 /// From the header to the top of the box plot.
 const HEADER_GAP: i32 = 44;
-const PLOT_H: i32 = 320;
+const PLOT_H: i32 = 460;
 /// From the bottom of the box plot to the centre of the average's row; the rule
 /// is halfway.
 const MEAN_GAP: i32 = 72;
 /// From the average's centre to the bottom edge.
 const FOOTER_H: i32 = 48;
 
-/// Width of the area the box plot is drawn in; the box takes 70 % of it.
-const PLOT_W: i32 = 230;
+/// Width of the box. The area it is drawn in is wider, by the share of a column
+/// the box leaves free.
+const BOX_W: i32 = 60;
+const BOX_AREA_W: i32 = (BOX_W as f64 / (2.0 * BOX_HALF_WIDTH)) as i32;
+/// The histogram beside the box: its base line and its longest bar.
+const BARS_X: i32 = 114;
+const BARS_W: i32 = 160;
+/// Most bars the histogram gets; fewer runs get fewer, wider ones.
+const MAX_BARS: usize = 26;
 /// Left edge of the names; the values end at the right margin.
 const NAME_X: i32 = 330;
 
@@ -43,9 +53,11 @@ const INK: RGBColor = RGBColor(30, 30, 30);
 const LEADER_COLOR: RGBColor = RGBColor(170, 170, 170);
 const RULE_COLOR: RGBColor = RGBColor(220, 220, 220);
 
-/// Renders the share card of one column: `(width, height, rgba_bytes)`.
+/// Renders the share card of one column: `(width, height, rgba_bytes)`. `scores`
+/// are the runs `col` was calculated from.
 pub fn render_column_card_rgba(
     col: &ColumnStats,
+    scores: &[u32],
     icon: Option<&ColumnIcon>,
 ) -> Result<(u32, u32, Vec<u8>)> {
     fonts::register()?;
@@ -67,6 +79,7 @@ pub fn render_column_card_rgba(
         let text_ys = spread_labels(&true_ys, ROW_GAP, plot_top as f32, (plot_bottom - 1) as f32);
         for (part, text_y) in parts.iter().zip(text_ys) {
             let text_y = text_y.round() as i32;
+            // Runs behind the histogram's bars, which are drawn after it.
             root.draw(&PathElement::new(
                 vec![
                     (part.right + 8, part.y),
@@ -78,6 +91,7 @@ pub fn render_column_card_rgba(
             ))?;
             draw_row(&root, part.name, part.value, text_y)?;
         }
+        draw_histogram(&root, col, scores, plot_top)?;
 
         let rule_y = plot_bottom + MEAN_GAP / 2;
         root.draw(&PathElement::new(
@@ -98,21 +112,78 @@ struct Part {
     right: i32,
 }
 
+/// The scores the plot's bottom and top stand for.
+fn score_range(col: &ColumnStats) -> (f64, f64) {
+    let (min, max) = (col.min as f64, col.max as f64);
+    // All runs equal: they sit in the middle rather than on an empty axis.
+    let pad = if max > min { 0.0 } else { 0.5 };
+    (min - pad, max + pad)
+}
+
+/// Draws how many runs scored how much, as bars growing to the right on the same
+/// vertical scale as the box. The middle half of the runs, the box's, is darker.
+fn draw_histogram(
+    root: &DrawingArea<BitMapBackend, Shift>,
+    col: &ColumnStats,
+    scores: &[u32],
+    top: i32,
+) -> Result<()> {
+    let (low, high) = score_range(col);
+    let bars = match col.max > col.min {
+        true => ((scores.len() as f64).sqrt().round() as usize).clamp(5, MAX_BARS),
+        false => 5, // odd, so the one filled bar is level with the flat box
+    };
+    let counts = bin_counts(scores, low, high, bars);
+    let longest = counts.iter().copied().max().unwrap_or(0).max(1);
+    let color = STAGE_COLORS[stage_index(col)];
+    let edge = |i: usize| top + PLOT_H - (i as f64 * PLOT_H as f64 / bars as f64).round() as i32;
+    for (i, count) in counts.into_iter().enumerate().filter(|(_, count)| *count > 0) {
+        let length = (BARS_W as f64 * count as f64 / longest as f64).round().max(2.0) as i32;
+        let middle = low + (i as f64 + 0.5) * (high - low) / bars as f64;
+        let in_box = (col.quartile_1..=col.quartile_3).contains(&middle);
+        root.draw(&Rectangle::new(
+            [(BARS_X, edge(i + 1) + 1), (BARS_X + length, edge(i) - 1)],
+            // Solid, so the leaders behind do not show through.
+            blend_on_white(color, if in_box { 0.5 } else { 0.25 }).filled(),
+        ))?;
+    }
+    Ok(())
+}
+
+/// How many of `scores` fall in each of `bins` equal parts of `low..=high`.
+fn bin_counts(scores: &[u32], low: f64, high: f64, bins: usize) -> Vec<usize> {
+    let mut counts = vec![0; bins];
+    for score in scores {
+        let at = (*score as f64 - low) / (high - low) * bins as f64;
+        counts[(at.max(0.0) as usize).min(bins - 1)] += 1;
+    }
+    counts
+}
+
+fn blend_on_white(color: RGBColor, opacity: f64) -> RGBColor {
+    let mix = |c: u8| (255.0 - (255.0 - c as f64) * opacity).round() as u8;
+    RGBColor(mix(color.0), mix(color.1), mix(color.2))
+}
+
+/// 0-based stage, for the stage colours.
+fn stage_index(col: &ColumnStats) -> usize {
+    col.stage.saturating_sub(1).min(2)
+}
+
 /// Draws the box plot with its top at `top`; returns its parts from top to bottom.
 fn draw_column_box(
     root: &DrawingArea<BitMapBackend, Shift>,
     col: &ColumnStats,
     top: i32,
 ) -> Result<[Part; 5]> {
-    let (min, max) = (col.min as f64, col.max as f64);
-    // All runs equal: a flat box in the middle rather than an empty axis.
-    let pad = if max > min { 0.0 } else { 0.5 };
-    let area = root.clone().shrink((MARGIN, top), (PLOT_W, PLOT_H));
+    let (low, high) = score_range(col);
+    let area_x = MARGIN - (BOX_AREA_W - BOX_W) / 2;
+    let area = root.clone().shrink((area_x, top), (BOX_AREA_W, PLOT_H));
     let mut chart = ChartBuilder::on(&area)
-        .build_cartesian_2d(0.0f64..1.0f64, (min - pad)..(max + pad))
+        .build_cartesian_2d(0.0f64..1.0f64, low..high)
         .context("Failed to build card box plot")?;
     let strokes = BoxStrokes { outline: 4, median: 5, whisker: 3 };
-    draw_box(&mut chart, 0.5, col.stage.saturating_sub(1).min(2), col, &strokes)?;
+    draw_box(&mut chart, 0.5, stage_index(col), col, &strokes)?;
 
     let part = |name, value, half_width| {
         let (right, y) = chart.backend_coord(&(0.5 + half_width, value));
@@ -128,11 +199,11 @@ fn draw_column_box(
         }
     };
     Ok([
-        cap("最大", max, col.quartile_3),
+        cap("最大", col.max as f64, col.quartile_3),
         part("Q3", col.quartile_3, BOX_HALF_WIDTH),
         part("中央", col.median, BOX_HALF_WIDTH),
         part("Q1", col.quartile_1, BOX_HALF_WIDTH),
-        cap("最小", min, col.quartile_1),
+        cap("最小", col.min as f64, col.quartile_1),
     ])
 }
 
@@ -229,9 +300,7 @@ fn format_thousands(v: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::charts::{
-        ColumnIcons, LIVE_ICON_HEIGHT, MEDIAN_COLOR, STAGE_COLORS, WHISKER_COLOR,
-    };
+    use super::super::charts::{ColumnIcons, LIVE_ICON_HEIGHT, MEDIAN_COLOR, WHISKER_COLOR};
     use super::super::statistics::DataSetStats;
     use super::*;
 
@@ -310,7 +379,7 @@ mod tests {
         for scores in [spread, crowded, equal] {
             let col = column(&scores);
             for icon in [None, Some(portrait())] {
-                let (w, h, rgba) = render_column_card_rgba(&col, icon.as_ref()).unwrap();
+                let (w, h, rgba) = render_column_card_rgba(&col, &scores, icon.as_ref()).unwrap();
                 assert_eq!(rgba.len(), (w * h * 4) as usize);
                 let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
                 let w = w as i32;
@@ -355,8 +424,10 @@ mod tests {
     #[test]
     fn leaders_join_each_part_of_the_box_to_its_row() {
         // Uneven on purpose, so no part can pass for another.
-        let col = column(&[[100_000].repeat(20), (0..81).map(|i| 300_000 + i * 5_000).collect(), vec![900_000]].concat());
-        let (w, _, rgba) = render_column_card_rgba(&col, None).unwrap();
+        let steps = (0..81).map(|i| 300_000 + i * 5_000).collect();
+        let scores = [[100_000].repeat(20), steps, vec![900_000]].concat();
+        let col = column(&scores);
+        let (w, _, rgba) = render_column_card_rgba(&col, &scores, None).unwrap();
         let px = |x: i32, y: i32| {
             let i = ((y * w as i32 + x) * 4) as usize;
             RGBColor(rgba[i], rgba[i + 1], rgba[i + 2])
@@ -367,24 +438,58 @@ mod tests {
             top + (down * (PLOT_H - 1) as f64).round() as i32
         };
         let near = |x: i32, y: i32, want: RGBColor| (-2..=2).any(|d| px(x, y + d) == want);
-        let box_right = MARGIN + (PLOT_W as f64 * (0.5 + BOX_HALF_WIDTH)) as i32;
         for v in [col.max as f64, col.quartile_3, col.median, col.quartile_1, col.min as f64] {
-            assert!(near(box_right + 20, y_of(v), LEADER_COLOR), "no leader at {v}");
+            // Between the box and the histogram, and right of its longest bar.
+            for x in [MARGIN + BOX_W + 14, BARS_X + BARS_W + 4] {
+                assert!(near(x, y_of(v), LEADER_COLOR), "no leader at {v}, x {x}");
+            }
         }
-        let off_centre = MARGIN + PLOT_W / 2 + 40;
+        let off_centre = MARGIN + BOX_W / 2 + 20;
         assert!(near(off_centre, y_of(col.median), MEDIAN_COLOR), "median line");
         let green = STAGE_COLORS[1];
         for v in [col.quartile_3, col.quartile_1] {
             assert!(near(off_centre, y_of(v), green), "box edge at {v}");
         }
-        assert!(near(MARGIN + PLOT_W / 2 + 30, y_of(col.max as f64), WHISKER_COLOR), "cap");
+        assert!(near(MARGIN + BOX_W / 2 + 12, y_of(col.max as f64), WHISKER_COLOR), "cap");
+    }
+
+    #[test]
+    fn scores_are_counted_into_equal_bins() {
+        // Both ends count, the upper one into the last bin.
+        assert_eq!(bin_counts(&[0, 9, 10, 25, 39, 40], 0.0, 40.0, 4), [2, 1, 1, 2]);
+        assert_eq!(bin_counts(&[7; 3], 6.5, 7.5, 5), [0, 0, 3, 0, 0]);
+        assert_eq!(bin_counts(&[], 0.0, 1.0, 2), [0, 0]);
+    }
+
+    #[test]
+    fn histogram_bars_are_as_long_as_their_counts_and_dark_beside_the_box() {
+        // 25 runs, so five bars: 2, 4, 10, 8 and 1 runs, lowest scores first.
+        let groups = [(0, 2), (250_000, 4), (500_000, 10), (700_000, 8), (1_000_000, 1)];
+        let scores: Vec<u32> = groups.iter().flat_map(|(s, n)| vec![*s; *n]).collect();
+        let col = column(&scores);
+        assert_eq!((col.quartile_1, col.quartile_3), (500_000.0, 700_000.0));
+        let (w, _, rgba) = render_column_card_rgba(&col, &scores, None).unwrap();
+        let top = MARGIN + TEXT_HEADER_H + HEADER_GAP;
+        for (i, (_, count)) in groups.into_iter().enumerate() {
+            let y = top + PLOT_H - (PLOT_H * (2 * i as i32 + 1)) / 10 + 20;
+            let dark = i == 2 || i == 3;
+            let want = blend_on_white(STAGE_COLORS[1], if dark { 0.5 } else { 0.25 });
+            let length = (BARS_X..NAME_X)
+                .take_while(|x| {
+                    let at = ((y * w as i32 + x) * 4) as usize;
+                    rgba[at..at + 3] == [want.0, want.1, want.2]
+                })
+                .count() as i32;
+            assert!((length - BARS_W * count as i32 / 10).abs() <= 1, "bar {i}: {length} px");
+        }
     }
 
     #[test]
     fn header_holds_portrait_stage_and_run_count() {
-        let col = column(&[500_000; 1234]);
+        let scores = [500_000; 1234];
+        let col = column(&scores);
         let icon = portrait();
-        let (w, _, rgba) = render_column_card_rgba(&col, Some(&icon)).unwrap();
+        let (w, _, rgba) = render_column_card_rgba(&col, &scores, Some(&icon)).unwrap();
         let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
         let px = |x: i32, y: i32| rgb[((y * w as i32 + x) * 3) as usize..][..3].to_vec();
         let (right, bottom) = (MARGIN + icon.0 as i32 - 1, MARGIN + icon.1 as i32 - 1);
@@ -405,7 +510,7 @@ mod tests {
     fn no_runs_does_not_panic() {
         let stats = DataSetStats::from_score_rows(&[]);
         for col in &stats.columns {
-            render_column_card_rgba(col, None).unwrap();
+            render_column_card_rgba(col, &[], None).unwrap();
         }
     }
 
@@ -420,7 +525,10 @@ mod tests {
             let page = page.to_rgba8();
             crate::automation::lineup::column_icons_from_page(&page, &regions, LIVE_ICON_HEIGHT)
         });
-        let wide: Vec<u32> = (0..522u32).map(|i| 414_000 + (i * 7_919) % 785_234).collect();
+        // A sum of three even spreads: most runs in the middle, few at the ends.
+        let wide: Vec<u32> = (0..522u32)
+            .map(|i| 214_000 + (i * 7_919) % 300_007 + (i * 5_417) % 290_011 + (i * 3_571) % 310_019)
+            .collect();
         let tight = [vec![1_199_234; 60], vec![1_199_300; 41], vec![2_999_999]].concat();
         let dir = std::env::temp_dir();
         for (name, scores, icon) in [
@@ -428,7 +536,7 @@ mod tests {
             ("tight", tight, icons.as_ref().map(|i| i.0[5].clone())),
             ("plain", wide, None),
         ] {
-            let (w, h, rgba) = render_column_card_rgba(&column(&scores), icon.as_ref()).unwrap();
+            let (w, h, rgba) = render_column_card_rgba(&column(&scores), &scores, icon.as_ref()).unwrap();
             let file = dir.join(format!("card_{name}.png"));
             image::RgbaImage::from_raw(w, h, rgba).unwrap().save(&file).unwrap();
             println!("wrote {}", file.display());

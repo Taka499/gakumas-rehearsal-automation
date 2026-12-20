@@ -23,8 +23,9 @@ pub struct LiveChartCache {
     rendered_count: usize,
     /// Latest per-column statistics for the live table (parallel to `tex`).
     stats: Option<DataSetStats>,
-    /// Included run count and flagged-excluded count for the figure's heading.
-    total: usize,
+    /// The runs behind `stats`, for the share card's histogram.
+    included: Vec<[[u32; 3]; 3]>,
+    /// Flagged-excluded count for the figure's heading.
     excluded: usize,
     /// Forces a re-render on the next frame even if the buffer row count is
     /// unchanged. Set after a review save so manual corrections / verifications
@@ -46,7 +47,7 @@ impl LiveChartCache {
             tex: None,
             rendered_count: 0,
             stats: None,
-            total: 0,
+            included: Vec::new(),
             excluded: 0,
             dirty: false,
             icons: None,
@@ -110,7 +111,7 @@ impl LiveChartCache {
                     .with_mipmap_mode(Some(egui::TextureFilter::Linear));
                 let tex = ctx.load_texture("live_box_plot", color, options);
                 self.tex = Some(tex);
-                self.total = included.len();
+                self.included = included;
                 self.excluded = excluded;
                 self.stats = Some(stats);
                 self.rendered_count = count;
@@ -141,8 +142,33 @@ impl LiveChartCache {
         self.stats.as_ref()
     }
 
+    /// The included runs' scores in column `k` (0 = S1C1 … 8 = S3C3).
+    pub fn column_scores(&self, k: usize) -> Vec<u32> {
+        self.included.iter().map(|run| run[k / 3][k % 3]).collect()
+    }
+
     /// (included, flagged-excluded) row counts of the current figure.
     pub fn counts(&self) -> (usize, usize) {
-        (self.total, self.excluded)
+        (self.included.len(), self.excluded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_scores_are_those_the_statistics_come_from() {
+        let mut cache = LiveChartCache::new();
+        cache.included = vec![
+            [[11, 12, 13], [21, 22, 23], [31, 32, 33]],
+            [[14, 15, 16], [24, 25, 26], [34, 35, 36]],
+        ];
+        let stats = DataSetStats::from_score_rows(&cache.included);
+        for (k, column) in stats.columns.iter().enumerate() {
+            let scores = cache.column_scores(k);
+            assert_eq!(scores.len(), 2);
+            assert_eq!((scores[0], scores[1]), (column.min, column.max), "column {k}");
+        }
     }
 }
