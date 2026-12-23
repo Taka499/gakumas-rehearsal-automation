@@ -3,7 +3,7 @@
 //! Tracks user input values and automation status for display.
 
 use crate::automation::results_edit::ReviewRow;
-use crate::automation::session_meta::ResumableSession;
+use crate::automation::session_meta::{count_captured, read_meta, ResumableSession};
 use eframe::egui::TextureHandle;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -253,6 +253,15 @@ impl AutomationStatus {
         matches!(self, Self::Running { .. })
     }
 
+    /// The state after 追加実行 on `session_path` was refused. Nothing ran, so it
+    /// shows the session's own counts: a finished one can be extended again, an
+    /// interrupted one can still be continued.
+    pub fn extend_refused(session_path: PathBuf, message: String) -> Self {
+        let completed = count_captured(&session_path);
+        let total = read_meta(&session_path).map_or(completed, |m| m.total.max(completed));
+        Self::Error { completed, total, message, session_path: Some(session_path) }
+    }
+
     /// If this terminal state can be resumed (interrupted with runs remaining and
     /// a known session folder), returns (completed, total, session_path).
     pub fn resumable(&self) -> Option<(u32, u32, std::path::PathBuf)> {
@@ -322,6 +331,35 @@ impl Default for GuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_extension_keeps_the_sessions_own_counts() {
+        use crate::automation::session_meta::{write_meta, RunMeta};
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().to_path_buf();
+        std::fs::create_dir(session.join("screenshots")).unwrap();
+        for i in 0..3 {
+            std::fs::write(session.join(format!("screenshots/{i}.png")), b"").unwrap();
+        }
+        let refused = || AutomationStatus::extend_refused(session.clone(), "refused".into());
+        let counts = |s: AutomationStatus| match s {
+            AutomationStatus::Error { completed, total, .. } => (completed, total),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(counts(refused()), (3, 3), "no metadata: the captured runs");
+        for (total, resumable) in [(10, true), (3, false)] {
+            let meta = RunMeta {
+                total,
+                completed: 3,
+                status: "aborted".into(),
+                message: None,
+                dismissed: false,
+            };
+            write_meta(&session, &meta);
+            assert_eq!(refused().resumable().is_some(), resumable);
+            assert_eq!(counts(refused()), (3, total));
+        }
+    }
 
     /// The review window must open showing only the rows that need a human
     /// decision: `flagged` on, everything else (incl. auto-`repaired`) off.

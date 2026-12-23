@@ -441,9 +441,12 @@ fn render_finished(
         AutomationStatus::Error { session_path, .. } => session_path.clone(),
         _ => None,
     };
-    if let Some(path) = session_path.as_ref() {
-        render_generated_files(ui, path);
-    }
+    // A refused start or resume ran nothing: the result actions below would open
+    // the previous session's results as if they were this one's.
+    let Some(session_path) = session_path else {
+        return;
+    };
+    render_generated_files(ui, &session_path);
 
     ui.add_space(16.0);
     ui.heading("アクション");
@@ -496,7 +499,7 @@ fn render_finished(
     // 追加実行 (extend): only for a finished series that is NOT resumable
     // (Completed, or a non-resumable terminal state) and that has a folder.
     // Mutually exclusive with the 続行 button rendered above.
-    if status.resumable().is_none() && session_path.is_some() {
+    if status.resumable().is_none() {
         render_extend_section(ui, &mut state.additional_iterations, actions);
     }
 }
@@ -887,6 +890,50 @@ fn render_resume_section(
                 actions.refresh_resumable = true;
             }
         });
+}
+
+#[cfg(test)]
+mod finished_panel_tests {
+    use super::*;
+
+    /// The texts of the finished panel for an error in `session_path`, while an
+    /// earlier session with rows to check is the latest one.
+    fn texts(session_path: Option<&str>) -> Vec<String> {
+        let status = AutomationStatus::Error {
+            completed: 1,
+            total: 5,
+            message: "refused".into(),
+            session_path: session_path.map(Into::into),
+        };
+        let mut state = GuiState {
+            latest_session_path: Some("previous".into()),
+            attention_counts: Some((2, 0)),
+            ..Default::default()
+        };
+        let out = egui::Context::default().run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_finished(ui, &mut state, &status, &mut PanelActions::default());
+            });
+        });
+        out.shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_error_without_a_session_offers_no_results_of_another() {
+        let has = |texts: &[String], part: &str| texts.iter().any(|t| t.contains(part));
+        let (with, without) = (texts(Some("this")), texts(None));
+        for part in ["グラフを生成", "フォルダを開く", "結果を確認・修正", "要確認の行"] {
+            assert!(has(&with, part), "{part}");
+            assert!(!has(&without, part), "{part}");
+        }
+        assert!(has(&without, "refused") && has(&without, "戻る"));
+    }
 }
 
 #[cfg(test)]

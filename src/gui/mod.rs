@@ -609,16 +609,8 @@ impl GuiApp {
                 ));
             }
             Err(e) => {
-                // The finished series itself is unchanged: show it as complete
-                // (completed == total), so 追加実行 stays available for a retry.
-                let completed =
-                    crate::automation::session_meta::count_captured(&session_path);
-                self.state.status = AutomationStatus::Error {
-                    completed,
-                    total: completed,
-                    message: e.to_string(),
-                    session_path: Some(session_path),
-                };
+                self.state.status =
+                    AutomationStatus::extend_refused(session_path, e.to_string());
                 crate::log(&format!("GUI: Failed to extend automation: {}", e));
             }
         }
