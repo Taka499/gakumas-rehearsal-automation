@@ -31,11 +31,16 @@ use crate::automation::lineup::{compare_lineups, Icon};
 use crate::automation::queue::OcrWorkItem;
 use crate::automation::references::ButtonReferences;
 use crate::capture::capture_gakumas_to_buffer;
+use crate::capture::screenshot::WindowSizeChanging;
 
-/// The `Error` text for a failed wait. An expired limit (`WaitTimeout`, the
-/// only failure a user can fix by themselves) becomes the pointed Japanese
-/// message; every other failure keeps the English `"<prefix>: <error>"`.
+/// The `Error` text for a failed wait. The failures a user can fix by themselves,
+/// an expired limit (`WaitTimeout`) and a window that keeps changing size
+/// (`WindowSizeChanging`), become pointed Japanese messages; every other
+/// failure keeps the English `"<prefix>: <error>"`.
 fn wait_error_message(prefix: &str, e: &anyhow::Error) -> String {
+    if e.is::<WindowSizeChanging>() {
+        return "ゲームウィンドウのサイズが変わり続けたため、画面を撮影できませんでした。サイズを変えずに、もう一度実行してください".to_string();
+    }
     match e.downcast_ref::<WaitTimeout>() {
         Some(t) => timeout_message_ja(t),
         None => format!("{}: {}", prefix, e),
@@ -876,6 +881,15 @@ mod tests {
             }
             other => panic!("expected Error, got {other}"),
         }
+    }
+
+    #[test]
+    fn a_window_that_keeps_changing_size_gets_a_japanese_message() {
+        let size = |w| windows::Graphics::SizeInt32 { Width: w, Height: 960 };
+        let e = anyhow::Error::new(WindowSizeChanging { session: size(540), frame: size(541) });
+        let msg = wait_error_message("Start page wait failed", &e);
+        assert!(msg.starts_with("ゲームウィンドウのサイズ"), "unexpected: {msg}");
+        assert_eq!(e.to_string(), "window size kept changing during capture (session 540x960, frame 541x960)");
     }
 
     #[test]
