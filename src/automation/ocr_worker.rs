@@ -6,14 +6,16 @@
 //! The OCR engine is the project-trained model pair (`ocr::model`,
 //! docs/EXECPLAN_CUSTOM_OCR_MODEL.md).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
+
+use anyhow::Context;
 
 use crate::automation::config::OcrRegions;
 use crate::automation::csv_writer::{append_to_csv, append_to_raw_csv};
 use crate::automation::queue::OcrWorkItem;
 use crate::ocr::model::ocr_screenshot_model;
-use crate::ocr::Recovery;
+use crate::ocr::{Recovery, StageReadout};
 
 /// Worst recovery outcome across the three stages (Flagged > Repaired > Ok).
 fn worst_recovery(flags: &[Recovery; 3]) -> Recovery {
@@ -25,6 +27,22 @@ fn worst_recovery(flags: &[Recovery; 3]) -> Recovery {
         Recovery::Ok
     }
 }
+
+/// Load one screenshot and read its scores.
+fn read_screenshot(path: &Path, regions: &OcrRegions) -> anyhow::Result<StageReadout> {
+    let img = image::open(path)
+        .with_context(|| format!("loading {}", crate::paths::relative_display(path)))?
+        .to_rgba8();
+    ocr_screenshot_model(&img, regions)
+}
+
+/// The readout recorded when a screenshot could not be read at all: no scores,
+/// flagged, so the run asks the user to check it instead of silently losing the row.
+const UNREADABLE: StageReadout = StageReadout {
+    scores: [[0; 3]; 3],
+    totals: [None; 3],
+    flags: [Recovery::Flagged; 3],
+};
 
 /// Runs the OCR worker loop.
 ///
@@ -49,30 +67,14 @@ pub fn run_ocr_worker(
                     crate::paths::relative_display(&work_item.screenshot_path)
                 ));
 
-                // Load screenshot from disk
-                let img = match image::open(&work_item.screenshot_path) {
-                    Ok(img) => img.to_rgba8(),
-                    Err(e) => {
+                let readout = read_screenshot(&work_item.screenshot_path, &regions)
+                    .unwrap_or_else(|e| {
                         crate::log(&format!(
-                            "OCR worker: failed to load {}: {}",
-                            crate::paths::relative_display(&work_item.screenshot_path),
-                            e
-                        ));
-                        continue; // Skip this item, continue with next
-                    }
-                };
-
-                // Run OCR
-                let readout = match ocr_screenshot_model(&img, &regions) {
-                    Ok(readout) => readout,
-                    Err(e) => {
-                        crate::log(&format!(
-                            "OCR worker: OCR failed for iteration {}: {}",
+                            "OCR worker: OCR failed for iteration {}: {:#}",
                             work_item.iteration, e
                         ));
-                        continue; // Skip this item, continue with next
-                    }
-                };
+                        UNREADABLE
+                    });
                 let scores = readout.scores;
 
                 // Log the extracted scores
@@ -217,5 +219,30 @@ mod tests {
         let raw = std::fs::read_to_string(dir.path().join("rehearsal_data.csv")).unwrap();
         let want: Vec<String> = rows[0].scores.iter().flatten().map(|v| v.to_string()).collect();
         assert_eq!(raw.trim(), want.join(","));
+    }
+
+    /// A screenshot that cannot be read still gets its row, flagged for review
+    /// (#21: such rows used to vanish and the run looked fine).
+    #[test]
+    fn unreadable_screenshot_is_recorded_as_flagged() {
+        use crate::automation::config::RelativeRect;
+
+        let dir = tempdir().unwrap();
+        let csv_path = dir.path().join("results.csv");
+        init_csv(&csv_path).unwrap();
+        let landscape = dir.path().join("landscape.png");
+        image::RgbaImage::new(1280, 720).save(&landscape).unwrap();
+        let (sender, receiver) = create_work_queue();
+        for (i, path) in [landscape, dir.path().join("missing.png")].into_iter().enumerate() {
+            sender.send(OcrWorkItem::new(path, i as u32 + 1)).unwrap();
+        }
+        drop(sender);
+        let region = [RelativeRect { x: 0.0, y: 0.1, width: 1.0, height: 0.022 }; 3];
+        run_ocr_worker(receiver, csv_path, OcrRegions { score: region, total: region });
+        let rows = crate::automation::results_edit::load_review_rows(dir.path()).unwrap();
+        let got: Vec<_> = rows.iter().map(|r| (r.iteration, r.scores, r.recovery.as_str())).collect();
+        assert_eq!(got, [(1, [[0; 3]; 3], "flagged"), (2, [[0; 3]; 3], "flagged")]);
+        let raw = std::fs::read_to_string(dir.path().join("rehearsal_data.csv")).unwrap();
+        assert_eq!(raw.lines().count(), 2);
     }
 }
