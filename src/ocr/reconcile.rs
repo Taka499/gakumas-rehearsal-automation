@@ -437,19 +437,13 @@ fn solve_single(total: u32) -> Option<u32> {
 
 /// Fallback when the checksum search found no satisfying combination.
 ///
-/// For a NON-collision-prone stage (invariant 3 — at most one non-zero score, or
-/// only sub-million scores, so no overlap is possible) a clean score is
-/// trustworthy on its own, so resolve rather than reflexively flag a correct read
-/// whose total/bonus mini-numbers merely mis-OCR'd:
+/// A stage with at most one non-zero score can still be resolved:
 ///   - single-character total-solve recovers a dropped leading digit
 ///     (e.g. 55,172 -> 855,172) directly from the (comma-tolerant) total,
 ///     corroborated by the bonus when present;
-///   - else accept the raw read as `Ok` when nothing contradicts it (bonus absent,
-///     or bonus corroborates the raw maximum);
-///   - else `Flagged` (the bonus positively disagrees, so there is real evidence
-///     of an error we cannot pin without a good total).
-/// A collision-prone stage keeps the old behaviour (Flagged; the caller's
-/// `reconstruct_from_digits` fallback handles those).
+///   - else the raw read is `Ok` only when the bonus corroborates it;
+///   - else `Flagged`: the total contradicts the read and nothing supports it.
+/// A stage with more scores is always `Flagged`.
 fn resolve_without_checksum(
     ocr_scores: [u32; 3],
     mut total_set: Vec<(u32, u32)>,
@@ -495,9 +489,9 @@ fn resolve_without_checksum(
         return (ocr_scores, Recovery::Flagged);
     }
 
-    // A single (or zero) non-zero slot: a noisy total need not condemn a clean
-    // lone score (its solve attempt above just failed). Lean on the bonus, which
-    // for one score fully corroborates it (the score IS the max).
+    // A single (or zero) non-zero slot whose solve attempt above failed. Only the
+    // bonus can still vouch for it: for one score it fully corroborates the read
+    // (the score IS the max). Without one, the total contradicts the read: flag.
     let max_plausible = ocr_scores
         .iter()
         .copied()
@@ -506,8 +500,7 @@ fn resolve_without_checksum(
         .unwrap_or(0);
     match bonus_ok {
         Some(b) if max_plausible / 5 == b => (ocr_scores, Recovery::Ok),
-        Some(_) => (ocr_scores, Recovery::Flagged),
-        None => (ocr_scores, Recovery::Ok),
+        _ => (ocr_scores, Recovery::Flagged),
     }
 }
 
@@ -987,6 +980,15 @@ mod tests {
         let (scores, rec) = reconcile_stage([500000, 0, 0], Some(9999999), Some(123456));
         assert_eq!(scores, [500000, 0, 0]);
         assert_eq!(rec, Recovery::Flagged);
+    }
+
+    #[test]
+    fn test_scores_no_reading_of_the_total_fits_are_flagged() {
+        // The total was read, but no lone score gives 700,001; and three empty
+        // slots cannot have a total at all. Nothing else checks these (#28).
+        for raw in [[500_000, 0, 0], [0, 500_000, 0], [0, 0, 0]] {
+            assert_eq!(reconcile_stage(raw, Some(700_001), None), (raw, Recovery::Flagged));
+        }
     }
 
     #[test]
