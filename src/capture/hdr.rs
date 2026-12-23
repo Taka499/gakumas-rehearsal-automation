@@ -2,11 +2,18 @@
 //!
 //! On an HDR display Windows composes the desktop in linear light where 1.0 is
 //! 80 nits, and shows ordinary (SDR) white at the brightness the user chose,
-//! typically 200-300 nits, so at 2.5-4.0. An 8-bit capture clips all of that at
-//! 1.0: most of the picture turns white, and neither the button detection nor
-//! the OCR works on it. Such a window is therefore captured in 16-bit float,
-//! divided by the SDR white level, and only then converted to 8 bits, which
-//! gives the picture an SDR display would have given.
+//! typically 200-300 nits, so at 2.5-4.0. An 8-bit capture of an ordinary window
+//! is scaled back by Windows, but with Auto HDR on the game's own output is HDR,
+//! and an 8-bit capture clips it at 1.0: most of the picture turns white, and
+//! neither the button detection nor the OCR works on it. A window on an HDR
+//! display is therefore captured in 16-bit float, divided by the SDR white
+//! level, and only then converted to 8 bits.
+//!
+//! Measured on Windows 11 with SDR white at 240 nits: an ordinary window comes
+//! out identical to a capture with HDR off. With Auto HDR its own curve stays in
+//! the picture (mid-tones 1.25 times brighter, white 1.93 times and clipped);
+//! the start button then matches its reference at 0.90, against 0.40 for an
+//! 8-bit capture and 0.99 with HDR off.
 
 use anyhow::{anyhow, Result};
 use windows::core::Interface;
