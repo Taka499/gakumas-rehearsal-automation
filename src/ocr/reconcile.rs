@@ -96,15 +96,13 @@ struct Cand {
 /// exhaustive small search over per-slot candidate values (raw, optionally
 /// +1,000,000 to restore a dropped leading "1", each with its units digit
 /// replaced 0..=9), keep combinations that satisfy the checksum exactly, and
-/// pick the one with the lowest *corruption-aware* cost. With no usable total,
-/// fall back to a conservative structural-only pass.
+/// pick the one with the lowest *corruption-aware* cost. With no usable total
+/// nothing can verify the read, so the stage is always `Flagged`.
 pub fn reconcile_stage(
     ocr_scores: [u32; 3],
     total: Option<u32>,
     bonus: Option<u32>,
 ) -> ([u32; 3], Recovery) {
-    let total_provided = total.is_some();
-
     // --- Step 0: validate inputs before trusting them. ---
     // Use each slot's *plausible magnitude* as the floor: an impossible raw value
     // (e.g. 4,177,174 from a leading-"1"->"4" misread) is larger than its true,
@@ -126,11 +124,11 @@ pub fn reconcile_stage(
         // pins floor(max/5), so a unique physically-valid leading-"1" restore that
         // makes the restored slot the max with floor(max/5) == bonus is strong
         // evidence (kept best-effort / Flagged since the bonus can't verify the
-        // non-max slots). Otherwise fall back to the conservative structural pass.
-        if let Some(rep) = bonus_driven_repair(ocr_scores, bonus_ok) {
-            return (rep, Recovery::Flagged);
-        }
-        return structural_only(ocr_scores, total_provided, bonus_ok);
+        // non-max slots). Otherwise keep the raw read. Either way the stage is
+        // flagged: the total is the only check that covers all three scores, so
+        // without it even a plausible-looking read is unverified.
+        let kept = bonus_driven_repair(ocr_scores, bonus_ok).unwrap_or(ocr_scores);
+        return (kept, Recovery::Flagged);
     };
 
     // --- Steps 2–3: build candidates and collect checksum-satisfying combos. ---
@@ -513,41 +511,6 @@ fn resolve_without_checksum(
     }
 }
 
-/// Structural-only fallback when no usable total is available (ExecPlan step 6).
-///
-/// Without the checksum we cannot recover from the numeric values alone — the
-/// lost-million markers (a leading-zero group, or provenance of an over-split
-/// token) live in the OCR *text*, which is not available here — so the raw
-/// scores are returned as best-effort. The flag distinguishes the two reasons we
-/// got here: a total that was *provided but rejected* as garbage is suspicious
-/// (Flagged), as is a present bonus that disagrees with the raw maximum; an
-/// absent total with a corroborating (or absent) bonus is treated as a clean
-/// read (Ok).
-fn structural_only(
-    ocr_scores: [u32; 3],
-    total_provided: bool,
-    bonus_ok: Option<u32>,
-) -> ([u32; 3], Recovery) {
-    let bonus_disagrees = bonus_ok.map_or(false, |b| derived_bonus(ocr_scores) != b);
-
-    // An overlap only happens between two adjacent >= 1,000,000 scores, so a
-    // stage with a >= 1M slot and at least two non-zero slots is collision-prone.
-    // Without a usable total we cannot verify the sum, and the bonus only pins
-    // the maximum — a million lost from a NON-max slot is invisible to it (this
-    // is exactly how a broken read once slipped through as Ok). Flag such stages
-    // rather than trust them.
-    let nonzero = ocr_scores.iter().filter(|&&s| s > 0).count();
-    let has_million = ocr_scores.iter().any(|&s| s >= 1_000_000);
-    let collision_prone = has_million && nonzero >= 2;
-
-    let recovery = if total_provided || bonus_disagrees || collision_prone {
-        Recovery::Flagged
-    } else {
-        Recovery::Ok
-    };
-    (ocr_scores, recovery)
-}
-
 /// Reconstructs a stage's scores directly from the score row's raw digit stream
 /// (all commas/spaces removed), guided by the total and bonus checksums.
 ///
@@ -880,7 +843,7 @@ mod tests {
 
     #[test]
     fn test_over_detected_total_rejected() {
-        // 8-digit total → demoted to None; drops to structural-only. Must not
+        // 8-digit total → demoted to None, so the read is unverified. Must not
         // emit any checksum-derived (units-edited or million-restored) value.
         let (scores, rec) =
             reconcile_stage([1327534, 151661, 0], Some(27447007), Some(265506));
@@ -911,12 +874,18 @@ mod tests {
     }
 
     #[test]
-    fn test_no_total_single_score_is_ok() {
-        // No total, a single non-zero sub-million score (a normal one-character
-        // stage) cannot have an overlap → Ok even without verification.
-        let (scores, rec) = reconcile_stage([450190, 0, 0], None, Some(90038));
-        assert_eq!(scores, [450190, 0, 0]);
-        assert_eq!(rec, Recovery::Ok);
+    fn test_no_total_always_flags() {
+        // Without a total nothing verifies the read, however plausible it looks:
+        // [9, 782, 186081] was recorded Ok for a true [907352, 67821, 186081] (#23).
+        // A lone score is no safer, and an agreeing bonus only pins the maximum.
+        for (raw, bonus) in [
+            ([9, 782, 186081], None),
+            ([450190, 0, 0], None),
+            ([450190, 0, 0], Some(90038)),
+            ([0, 0, 0], None),
+        ] {
+            assert_eq!(reconcile_stage(raw, None, bonus), (raw, Recovery::Flagged), "{raw:?} {bonus:?}");
+        }
     }
 
     #[test]
