@@ -159,8 +159,10 @@ pub struct ReferenceImage {
 }
 
 /// Lowest contrast, relative to the reference, at which a shape match counts.
-/// Below it the button is still fading in or dimmed.
-const MIN_SHAPE_CONTRAST: f32 = 0.87;
+/// Below it the button is still fading in or dimmed. Auto HDR raises contrast:
+/// ready buttons measured 1.01-1.09 under it, the dimmed Skip button 0.48-0.69,
+/// and a button faded in to 80 % would be at 0.94.
+const MIN_SHAPE_CONTRAST: f32 = 0.95;
 
 /// How well a captured region shows the reference's button (0.0 to 1.0).
 ///
@@ -690,6 +692,8 @@ mod button_match_tests {
         for alpha in [0.2, 0.5, 0.8] {
             let faded = mapped(&img, |v| 100.0 + (v - 100.0) * alpha);
             assert!(button_similarity(&faded, &skip, true) < 0.85, "alpha {alpha}");
+            let boosted = mapped(&faded, auto_hdr);
+            assert!(button_similarity(&boosted, &skip, true) < 0.85, "alpha {alpha} under Auto HDR");
         }
     }
 
