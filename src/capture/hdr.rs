@@ -130,7 +130,7 @@ impl HdrToSdr {
 }
 
 /// Linear light (1.0 = white) to an 8-bit sRGB value; out-of-range light is clipped.
-fn encode_srgb(linear: f32) -> u8 {
+pub fn encode_srgb(linear: f32) -> u8 {
     // `max` also turns NaN into 0.
     let l = linear.max(0.0).min(1.0);
     let v = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };

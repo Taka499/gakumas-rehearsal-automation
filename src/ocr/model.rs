@@ -22,7 +22,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use image::{ImageBuffer, Rgba};
 use tract_onnx::prelude::*;
 
-use super::preprocess::{crop_region, to_reference_size};
+use super::preprocess::{crop_region, to_reference_size, undo_auto_hdr_boost};
 use super::reconcile::{reconcile_stage, reconstruct_from_digits, Recovery};
 use super::StageReadout;
 use crate::automation::config::{OcrRegions, RelativeRect};
@@ -295,16 +295,43 @@ pub fn read_screenshot_model(
         flags: [Recovery::Ok; 3],
     };
     let mut raw: [RawStage; 3] = Default::default();
+    let mut darker = None;
     for s in 0..3 {
-        let (row_text, row_conf) = read_region(img, &regions.score[s], CropKind::Row)?;
-        let (total_text, total_conf) = read_region(img, &regions.total[s], CropKind::Total)?;
-        let (scores, total, flag) = stage_from_readings(&row_text, &total_text);
-        readout.scores[s] = scores;
-        readout.totals[s] = total;
-        readout.flags[s] = flag;
-        raw[s] = RawStage { row_text, row_conf, total_text, total_conf };
+        let (mut stage, mut reading) = read_stage(img, regions, s)?;
+        if stage.2 == Recovery::Flagged {
+            // The screenshot may carry Auto HDR's brightness boost. A second
+            // reading without it counts only when the total confirms it.
+            let darker = darker.get_or_insert_with(|| undo_auto_hdr_boost(img));
+            let (again, again_reading) = read_stage(darker, regions, s)?;
+            if again.2 == Recovery::Ok && total_confirms(again.0, again.1) {
+                (stage, reading) = (again, again_reading);
+            }
+        }
+        (readout.scores[s], readout.totals[s], readout.flags[s]) = stage;
+        raw[s] = reading;
     }
     Ok((readout, raw))
+}
+
+/// Scores, total and recovery of one stage.
+type StageResult = ([u32; 3], Option<u32>, Recovery);
+
+/// Reads stage `s` (0-based) of a screenshot at the reference size.
+fn read_stage(
+    img: &ImageBuffer<Rgba<u8>, Vec<u8>>,
+    regions: &OcrRegions,
+    s: usize,
+) -> Result<(StageResult, RawStage)> {
+    let (row_text, row_conf) = read_region(img, &regions.score[s], CropKind::Row)?;
+    let (total_text, total_conf) = read_region(img, &regions.total[s], CropKind::Total)?;
+    let stage = stage_from_readings(&row_text, &total_text);
+    Ok((stage, RawStage { row_text, row_conf, total_text, total_conf }))
+}
+
+/// Whether the stage total is exactly what the scores add up to, bonus included.
+fn total_confirms(scores: [u32; 3], total: Option<u32>) -> bool {
+    let max = scores.iter().copied().max().unwrap_or(0);
+    total == Some(scores.iter().sum::<u32>() + max / 5)
 }
 
 #[cfg(test)]
@@ -583,6 +610,27 @@ mod tests {
             assert_eq!(r.totals, want_totals.map(Some), "{path}");
             assert_eq!(r.flags, [Recovery::Ok; 3], "{path}");
         }
+    }
+
+    /// A capture with Windows' Auto HDR on (#25): the brighter background made the
+    /// model drop the last digit of 1,018,867 until flagged stages were read again
+    /// with the boost taken away.
+    #[test]
+    fn model_reads_an_auto_hdr_capture() {
+        crate::automation::config::init_config();
+        let cfg: AutomationConfig =
+            serde_json::from_str(&std::fs::read_to_string(repo().join("config.json")).unwrap()).unwrap();
+        let img = load_png("tests/fixtures/auto_hdr_samples/007_20261223_233656.png");
+        let r = read_screenshot_model(&img, &cfg.ocr_regions()).unwrap().0;
+        assert_eq!(r.scores, [[1124924, 473307, 0], [501224, 0, 0], [1018867, 1370648, 0]]);
+        assert_eq!(r.flags, [Recovery::Ok; 3]);
+    }
+
+    #[test]
+    fn a_total_confirms_only_the_exact_sum() {
+        assert!(total_confirms([1018867, 1370648, 0], Some(2663644)));
+        assert!(!total_confirms([101886, 1370648, 0], Some(2663644)));
+        assert!(!total_confirms([500000, 0, 0], None));
     }
 
     /// A game window of another size is read too (#21: v0.13.0 rejected 541x961):
