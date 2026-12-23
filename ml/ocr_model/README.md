@@ -11,6 +11,8 @@ Two crop kinds per stage, cut from the screenshot with the `score_regions` and `
 
 Pixels are converted to grayscale with `L = (299R + 587G + 114B + 500) // 1000`, kept at native height (rows 28 px, totals 44 px; never resampled) and cut to a fixed width by dropping columns on the right (rows 720 px, totals 288 px; never padded), then fed as `float32 [1, 1, H, W]` scaled to 0..1. The output `logits [1, 13, W/4]` is decoded greedily with CTC: per column take the most likely of blank + `0123456789 -`, merge repeats, drop blanks. `src/ocrmodel/geometry.py` and `ctc.py` are the contract the Rust side must match.
 
+The models are trained on 720x1280 / 721x1281 captures only. The app rescales any other capture size to 720x1280 before cropping (`src/ocr/preprocess.rs::to_reference_size`, 450 px wide at least); the Python side does not, and rejects such images. After changing a model, re-measure other window sizes with the ignored Rust test `ocr_window_size_sweep` (inputs in its doc comment).
+
 Labels come from the session CSVs (`results.csv`), never from re-running OCR: the row label is the CSV row, and the total label is computed as `c1 + c2 + c3 + floor(max / 5)`. Rows recorded `ok`/`repaired` train; `manual`/`verified` rows (human-checked) are never trained on and form the "gold" evaluation set; sessions listed in `split.json` are held out. Corrections a human has adjudicated live in `label_overrides.csv` (`session,screenshot,stage,c1,c2,c3`, stage 1-based) and take precedence over the CSVs.
 
 ## Setup

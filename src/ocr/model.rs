@@ -11,7 +11,9 @@
 //! truncating `f32` arithmetic as `preprocess::crop_region`, convert to
 //! grayscale with `L = (299R + 587G + 114B + 500) / 1000` (integer), keep the
 //! native height, and cut to a fixed width by dropping columns on the right —
-//! never resample, never pad. `src/ocr/testdata/model_parity.json` (written by
+//! never resample, never pad. Captures of any other size than the two trained
+//! ones are first rescaled as a whole (`preprocess::to_reference_size`).
+//! `src/ocr/testdata/model_parity.json` (written by
 //! `python -m ocrmodel.export_fixtures`) pins the exact bytes and outputs.
 
 use std::sync::OnceLock;
@@ -20,7 +22,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use image::{ImageBuffer, Rgba};
 use tract_onnx::prelude::*;
 
-use super::preprocess::crop_region;
+use super::preprocess::{crop_region, to_reference_size};
 use super::reconcile::{reconcile_stage, reconstruct_from_digits, Recovery};
 use super::StageReadout;
 use crate::automation::config::{OcrRegions, RelativeRect};
@@ -286,6 +288,7 @@ pub fn read_screenshot_model(
     img: &ImageBuffer<Rgba<u8>, Vec<u8>>,
     regions: &OcrRegions,
 ) -> Result<(StageReadout, [RawStage; 3])> {
+    let img = &*to_reference_size(img)?;
     let mut readout = StageReadout {
         scores: [[0; 3]; 3],
         totals: [None; 3],
@@ -571,6 +574,83 @@ mod tests {
             assert_eq!(r.scores, want_scores, "{path}");
             assert_eq!(r.totals, want_totals.map(Some), "{path}");
             assert_eq!(r.flags, [Recovery::Ok; 3], "{path}");
+        }
+    }
+
+    /// A game window of another size is read too (#21: v0.13.0 rejected 541x961):
+    /// the fixtures, shrunk or enlarged to other window sizes, read as at 720x1280.
+    #[test]
+    fn model_reads_other_window_sizes() {
+        crate::automation::config::init_config();
+        let cfg: AutomationConfig =
+            serde_json::from_str(&std::fs::read_to_string(repo().join("config.json")).unwrap()).unwrap();
+        let regions = cfg.ocr_regions();
+        for path in [
+            "tests/fixtures/model_parity/720x1280_001_20260621_153829.png",
+            "tests/fixtures/shrink_to_fit_samples/gakumas_20260916_144239.png",
+        ] {
+            let img = load_png(path);
+            let want = read_screenshot_model(&img, &regions).unwrap().0;
+            assert_eq!(want.flags, [Recovery::Ok; 3], "{path}");
+            for (w, h) in [(541, 961), (1080, 1920)] {
+                let other = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
+                let got = read_screenshot_model(&other, &regions).unwrap().0;
+                assert_eq!((got.scores, got.totals, got.flags), (want.scores, want.totals, want.flags), "{path} at {w}x{h}");
+            }
+        }
+    }
+
+    /// Window-size sweep (#21): shrink or enlarge real 720x1280 screenshots to other
+    /// window sizes and count how the shipping engine reads them. The truth is
+    /// the native-size reading, for screenshots where all three stages are `Ok`.
+    /// `GAKUMAS_SWEEP_IN` is a JSON array of image paths, `GAKUMAS_SWEEP_WIDTHS`
+    /// a comma-separated list of window widths.
+    #[test]
+    #[ignore = "measurement; set GAKUMAS_SWEEP_IN and GAKUMAS_SWEEP_WIDTHS"]
+    fn ocr_window_size_sweep() {
+        let input = std::env::var("GAKUMAS_SWEEP_IN").expect("set GAKUMAS_SWEEP_IN");
+        let widths: Vec<u32> = std::env::var("GAKUMAS_SWEEP_WIDTHS").expect("set GAKUMAS_SWEEP_WIDTHS")
+            .split(',').map(|w| w.trim().parse().expect("width")).collect();
+        crate::automation::config::init_config();
+        let cfg: AutomationConfig =
+            serde_json::from_str(&std::fs::read_to_string(repo().join("config.json")).unwrap()).unwrap();
+        let regions = cfg.ocr_regions();
+        let paths: Vec<String> = serde_json::from_str(&std::fs::read_to_string(&input).unwrap()).unwrap();
+        // Per width: stages read, repaired, flagged, silently wrong.
+        let sweep = |part: &[String]| -> Vec<[u32; 4]> {
+            let mut counts = vec![[0u32; 4]; widths.len()];
+            for path in part {
+                let img = image::open(path).unwrap_or_else(|e| panic!("open {path}: {e}")).to_rgba8();
+                let truth = read_screenshot_model(&img, &regions).unwrap().0;
+                if truth.flags != [Recovery::Ok; 3] {
+                    continue;
+                }
+                for (count, &w) in counts.iter_mut().zip(&widths) {
+                    let h = (w as f32 * 16.0 / 9.0).round() as u32;
+                    let other = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
+                    let got = read_screenshot_model(&other, &regions).unwrap().0;
+                    for s in 0..3 {
+                        count[0] += 1;
+                        count[1] += (got.flags[s] == Recovery::Repaired) as u32;
+                        count[2] += (got.flags[s] == Recovery::Flagged) as u32;
+                        count[3] += (got.flags[s] != Recovery::Flagged && got.scores[s] != truth.scores[s]) as u32;
+                    }
+                }
+            }
+            counts
+        };
+        let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).max(1));
+        let parts: Vec<Vec<[u32; 4]>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = paths
+                .chunks(paths.len().div_ceil(threads).max(1))
+                .map(|part| scope.spawn(|| sweep(part)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        println!("width stages repaired flagged silently_wrong");
+        for (i, w) in widths.iter().enumerate() {
+            let n: [u32; 4] = std::array::from_fn(|k| parts.iter().map(|p| p[i][k]).sum());
+            println!("{w} {} {} {} {}", n[0], n[1], n[2], n[3]);
         }
     }
 

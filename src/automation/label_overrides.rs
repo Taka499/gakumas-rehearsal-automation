@@ -13,6 +13,8 @@
 //!   `manual` (a human corrected it, `docs/adr/0007`);
 //! - values already equal and the row is `flagged`/`repaired` → the row becomes
 //!   `verified` (a human confirmed the recorded value);
+//! - a flagged row with a zero in a stage no override covers stays `flagged` in
+//!   both cases (`ReviewRow::has_unconfirmed_zero`);
 //! - otherwise the row is left alone, so pressing the button twice changes nothing.
 //!
 //! [`apply_to_sessions`] is the I/O wrapper: it loads each named session with
@@ -26,8 +28,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Result};
 
 use super::results_edit::{
-    count_result_records, load_review_rows, raw_state, save_review_rows, RawState, ReviewRow, RECOVERY_MANUAL,
-    RECOVERY_VERIFIED,
+    count_result_records, load_review_rows, raw_state, save_review_rows, RawState, ReviewRow,
+    RECOVERY_MANUAL, RECOVERY_VERIFIED,
 };
 
 /// The exact header the tooling writes.
@@ -128,23 +130,28 @@ pub fn apply_to_rows(rows: &mut [ReviewRow], overrides: &[&Override]) -> RowsOut
     for (i, os) in per_row {
         let row = &mut rows[i];
         let mut values_changed = false;
+        let adjudicated: Vec<usize> = os.iter().map(|o| o.stage - 1).collect();
         for o in os {
             if row.scores[o.stage - 1] != o.scores {
                 row.scores[o.stage - 1] = o.scores;
                 values_changed = true;
             }
         }
-        // Every branch that returns Some changes the row: either values moved, or
-        // a flagged/repaired recovery becomes verified.
-        let new_recovery = if values_changed {
+        // The row changes when values moved, or when its recovery does. A flagged
+        // row with a zero in a stage no override settles stays flagged.
+        let recovery = if row.has_unconfirmed_zero(&adjudicated) {
+            None
+        } else if values_changed {
             Some(RECOVERY_MANUAL)
         } else if matches!(row.recovery.as_str(), "flagged" | "repaired") {
             Some(RECOVERY_VERIFIED)
         } else {
             None
         };
-        if let Some(rec) = new_recovery {
+        if let Some(rec) = recovery {
             row.recovery = rec.to_string();
+        }
+        if values_changed || recovery.is_some() {
             out.changed += 1;
         }
     }
@@ -292,6 +299,26 @@ mod tests {
         let out = apply_to_rows(&mut rows, &[&o]);
         assert_eq!(out.changed, 1);
         assert_eq!(rows[0].scores, [[1, 2, 3], [4, 50, 6], [7, 8, 9]]);
+        assert_eq!(rows[0].recovery, "manual");
+    }
+
+    #[test]
+    fn unread_row_stays_flagged_until_every_stage_has_scores() {
+        let mut rows = vec![row("001.png", [[0; 3]; 3], "flagged")];
+        let stage = |stage| Override { session: "s".into(), screenshot: "001.png".into(), stage, scores: [7, 8, 9] };
+        assert_eq!(apply_to_rows(&mut rows, &[&stage(1)]).changed, 1);
+        assert_eq!(rows[0].recovery, "flagged");
+        assert_eq!(apply_to_rows(&mut rows, &[&stage(1)]).changed, 0, "idempotent");
+        assert_eq!(rows[0].recovery, "flagged");
+        assert_eq!(apply_to_rows(&mut rows, &[&stage(2), &stage(3)]).changed, 1);
+        assert_eq!(rows[0].recovery, "manual");
+        // Partly typed in the review window: the other stages' zeros still count.
+        let mut rows = vec![row("001.png", [[1, 0, 0], [2, 0, 0], [3, 0, 0]], "flagged")];
+        apply_to_rows(&mut rows, &[&stage(1)]);
+        assert_eq!(rows[0].recovery, "flagged");
+        // A zero the override itself sets is a real empty slot.
+        let mut rows = vec![row("001.png", [[0; 3], [4, 5, 6], [7, 8, 9]], "flagged")];
+        apply_to_rows(&mut rows, &[&Override { scores: [7, 8, 0], ..stage(1) }]);
         assert_eq!(rows[0].recovery, "manual");
     }
 

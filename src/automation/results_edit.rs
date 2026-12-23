@@ -37,6 +37,25 @@ pub struct ReviewRow {
     pub recovery: String,
 }
 
+impl ReviewRow {
+    /// Whether this is a flagged row with a zero in a stage other than
+    /// `adjudicated` (0-based), the stages whose zeros are known empty slots.
+    pub fn has_unconfirmed_zero(&self, adjudicated: &[usize]) -> bool {
+        self.recovery == "flagged"
+            && (0..3).any(|s| !adjudicated.contains(&s) && self.scores[s].contains(&0))
+    }
+
+    /// Marks the row `manual` after cells were edited in the review window. A
+    /// flagged row that still holds a zero stays `flagged`: the zero may be a
+    /// score that was never read, and only a person can tell it from an empty
+    /// slot. The ✓, which also saves, resolves such a row (docs/adr/0007).
+    pub fn mark_edited(&mut self) {
+        if !self.has_unconfirmed_zero(&[]) {
+            self.recovery = RECOVERY_MANUAL.to_string();
+        }
+    }
+}
+
 /// The recovery marker written for a row the user corrected by hand.
 pub const RECOVERY_MANUAL: &str = "manual";
 
@@ -113,8 +132,8 @@ pub fn load_review_rows(session_dir: &Path) -> Result<Vec<ReviewRow>> {
 /// Rewrites `results.csv` (header + every row) and patches `rehearsal_data.csv`
 /// line-for-line from the same `rows`, in the given order.
 ///
-/// The caller is responsible for having set `recovery = RECOVERY_MANUAL` on rows
-/// it changed. Both files are written via a temp file + rename so a crash mid-
+/// The caller is responsible for having marked the rows it changed
+/// ([`ReviewRow::mark_edited`]). Both files are written via a temp file + rename so a crash mid-
 /// write cannot leave a truncated CSV.
 pub fn save_review_rows(session_dir: &Path, rows: &[ReviewRow]) -> Result<()> {
     // results.csv
@@ -261,6 +280,27 @@ mod tests {
         let raw = std::fs::read_to_string(raw_path(dir.path())).unwrap();
         let line2 = raw.lines().nth(1).unwrap();
         assert_eq!(line2, "206174,1032,48189,206174,1032249,1048189,11,22,33");
+    }
+
+    #[test]
+    fn edited_flagged_row_with_a_zero_needs_the_check_mark() {
+        let mut row = ReviewRow {
+            iteration: 1,
+            timestamp: String::new(),
+            screenshot: String::new(),
+            scores: [[1, 0, 0], [2, 0, 0], [3, 0, 0]],
+            recovery: "flagged".to_string(),
+        };
+        row.mark_edited();
+        assert_eq!(row.recovery, "flagged");
+        row.scores = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+        row.mark_edited();
+        assert_eq!(row.recovery, RECOVERY_MANUAL);
+        // ✓ sets `verified` before saving, so the edit then counts, zeros included.
+        row.scores[2] = [7, 8, 0];
+        row.recovery = RECOVERY_VERIFIED.to_string();
+        row.mark_edited();
+        assert_eq!(row.recovery, RECOVERY_MANUAL);
     }
 
     #[test]
