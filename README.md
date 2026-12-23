@@ -13,7 +13,7 @@
 
 ## 使い方
 
-1. `gakumas-rehearsal-automation.exe` を起動（管理者権限が必要）
+1. ダウンロードした ZIP をすべて展開し、展開先の `gakumas-rehearsal-automation.exe` を起動（管理者権限が必要）。ZIP の中から直接起動すると `resources/` の画像を読み込めず、自動実行は開始されません
 2. システムトレイにアイコンが表示される
 3. ゲームを起動した状態で `Ctrl+Shift+S` を押す
 4. `screenshots/` フォルダに `gakumas_YYYYMMDD_HHMMSS.png` として保存される
@@ -77,7 +77,7 @@ Screenshot tool for capturing the client area of Gakuen iDOLM@STER (gakumas.exe)
 
 ## Usage
 
-1. Run `gakumas-rehearsal-automation.exe` (requires administrator privileges)
+1. Extract the whole downloaded ZIP, then run `gakumas-rehearsal-automation.exe` from the extracted folder (requires administrator privileges). Started from inside the ZIP, the app cannot load the images in `resources/` and refuses to start automation
 2. An icon appears in the system tray
 3. With the game running, press `Ctrl+Shift+S`
 4. Screenshot is saved as `gakumas_YYYYMMDD_HHMMSS.png` in the `screenshots/` folder

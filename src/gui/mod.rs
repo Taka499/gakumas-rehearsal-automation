@@ -609,6 +609,8 @@ impl GuiApp {
                 ));
             }
             Err(e) => {
+                self.state.status =
+                    AutomationStatus::extend_refused(session_path, e.to_string());
                 crate::log(&format!("GUI: Failed to extend automation: {}", e));
             }
         }
@@ -657,6 +659,14 @@ impl GuiApp {
                     ));
                 }
                 Err(e) => {
+                    // No session path: 戻る leads back to the picker, and the
+                    // panel must not offer 続行 on a folder that may be gone.
+                    self.state.status = AutomationStatus::Error {
+                        completed: s.completed,
+                        total: s.total,
+                        message: e.to_string(),
+                        session_path: None,
+                    };
                     crate::log(&format!("GUI: Failed to resume selected session: {}", e));
                     // Refresh the list in case the folder vanished.
                     self.scan_resumable_sessions();
