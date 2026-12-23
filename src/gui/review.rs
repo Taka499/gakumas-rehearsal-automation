@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::automation::results_edit::{
-    load_review_rows, save_review_rows, ReviewRow, RECOVERY_MANUAL, RECOVERY_VERIFIED,
+    load_review_rows, save_review_rows, ReviewRow, RECOVERY_VERIFIED,
 };
 
 use super::copyable::CopyToast;
@@ -94,7 +94,7 @@ impl ReviewController {
     }
 
     /// Persist the review edits: parse each row's buffers, mark changed rows
-    /// `manual`, rewrite both CSVs, and re-seed the buffers from the saved rows.
+    /// `manual` (partly unread ones stay flagged), rewrite both CSVs, and re-seed the buffers from the saved rows.
     /// Returns `None` when there is nothing to save or the write failed.
     fn save(&mut self) -> Option<SaveEffects> {
         let review = self.state.as_mut()?;
@@ -118,7 +118,7 @@ impl ReviewController {
             }
             if row_changed {
                 row.scores = new_scores;
-                row.recovery = RECOVERY_MANUAL.to_string();
+                row.mark_corrected();
                 changed += 1;
             }
         }
@@ -128,7 +128,7 @@ impl ReviewController {
                 review.dirty = false;
                 review.edits = edits_from_rows(&review.rows);
                 crate::log(&format!(
-                    "GUI: Saved review edits ({} row(s) marked manual) to {}",
+                    "GUI: Saved review edits ({} row(s) changed) to {}",
                     changed,
                     session_path.display()
                 ));

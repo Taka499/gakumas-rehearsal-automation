@@ -13,6 +13,8 @@
 //!   `manual` (a human corrected it, `docs/adr/0007`);
 //! - values already equal and the row is `flagged`/`repaired` → the row becomes
 //!   `verified` (a human confirmed the recorded value);
+//! - a flagged row with a stage still without scores stays `flagged` in both cases
+//!   (`ReviewRow::mark_corrected`);
 //! - otherwise the row is left alone, so pressing the button twice changes nothing.
 //!
 //! [`apply_to_sessions`] is the I/O wrapper: it loads each named session with
@@ -26,7 +28,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Result};
 
 use super::results_edit::{
-    count_result_records, load_review_rows, raw_state, save_review_rows, RawState, ReviewRow, RECOVERY_MANUAL,
+    count_result_records, load_review_rows, raw_state, save_review_rows, RawState, ReviewRow,
     RECOVERY_VERIFIED,
 };
 
@@ -134,17 +136,13 @@ pub fn apply_to_rows(rows: &mut [ReviewRow], overrides: &[&Override]) -> RowsOut
                 values_changed = true;
             }
         }
-        // Every branch that returns Some changes the row: either values moved, or
-        // a flagged/repaired recovery becomes verified.
-        let new_recovery = if values_changed {
-            Some(RECOVERY_MANUAL)
-        } else if matches!(row.recovery.as_str(), "flagged" | "repaired") {
-            Some(RECOVERY_VERIFIED)
-        } else {
-            None
-        };
-        if let Some(rec) = new_recovery {
-            row.recovery = rec.to_string();
+        // The row changes when values moved, or when a flagged/repaired recovery
+        // becomes verified. A partly unread row stays flagged either way.
+        if values_changed {
+            row.mark_corrected();
+            out.changed += 1;
+        } else if matches!(row.recovery.as_str(), "flagged" | "repaired") && !row.is_partly_unread() {
+            row.recovery = RECOVERY_VERIFIED.to_string();
             out.changed += 1;
         }
     }
@@ -292,6 +290,18 @@ mod tests {
         let out = apply_to_rows(&mut rows, &[&o]);
         assert_eq!(out.changed, 1);
         assert_eq!(rows[0].scores, [[1, 2, 3], [4, 50, 6], [7, 8, 9]]);
+        assert_eq!(rows[0].recovery, "manual");
+    }
+
+    #[test]
+    fn unread_row_stays_flagged_until_every_stage_has_scores() {
+        let mut rows = vec![row("001.png", [[0; 3]; 3], "flagged")];
+        let stage = |stage| Override { session: "s".into(), screenshot: "001.png".into(), stage, scores: [7, 8, 9] };
+        assert_eq!(apply_to_rows(&mut rows, &[&stage(1)]).changed, 1);
+        assert_eq!(rows[0].recovery, "flagged");
+        assert_eq!(apply_to_rows(&mut rows, &[&stage(1)]).changed, 0, "idempotent");
+        assert_eq!(rows[0].recovery, "flagged");
+        assert_eq!(apply_to_rows(&mut rows, &[&stage(2), &stage(3)]).changed, 1);
         assert_eq!(rows[0].recovery, "manual");
     }
 

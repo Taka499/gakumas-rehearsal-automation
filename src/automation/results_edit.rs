@@ -37,6 +37,23 @@ pub struct ReviewRow {
     pub recovery: String,
 }
 
+impl ReviewRow {
+    /// Marks the row `manual` after a correction. A flagged row that still has a
+    /// stage without any score stays `flagged`: those zeros mean "not read", and
+    /// clearing the flag would let them into the statistics. An explicit ✓
+    /// (`verified`) still resolves such a row.
+    pub fn mark_corrected(&mut self) {
+        if !self.is_partly_unread() {
+            self.recovery = RECOVERY_MANUAL.to_string();
+        }
+    }
+
+    /// A flagged row with a stage nobody has read or entered yet.
+    pub fn is_partly_unread(&self) -> bool {
+        self.recovery == "flagged" && self.scores.contains(&[0; 3])
+    }
+}
+
 /// The recovery marker written for a row the user corrected by hand.
 pub const RECOVERY_MANUAL: &str = "manual";
 
@@ -113,8 +130,8 @@ pub fn load_review_rows(session_dir: &Path) -> Result<Vec<ReviewRow>> {
 /// Rewrites `results.csv` (header + every row) and patches `rehearsal_data.csv`
 /// line-for-line from the same `rows`, in the given order.
 ///
-/// The caller is responsible for having set `recovery = RECOVERY_MANUAL` on rows
-/// it changed. Both files are written via a temp file + rename so a crash mid-
+/// The caller is responsible for having called [`ReviewRow::mark_corrected`] on
+/// rows it changed. Both files are written via a temp file + rename so a crash mid-
 /// write cannot leave a truncated CSV.
 pub fn save_review_rows(session_dir: &Path, rows: &[ReviewRow]) -> Result<()> {
     // results.csv
@@ -261,6 +278,27 @@ mod tests {
         let raw = std::fs::read_to_string(raw_path(dir.path())).unwrap();
         let line2 = raw.lines().nth(1).unwrap();
         assert_eq!(line2, "206174,1032,48189,206174,1032249,1048189,11,22,33");
+    }
+
+    #[test]
+    fn partly_corrected_unread_row_stays_flagged() {
+        let mut row = ReviewRow {
+            iteration: 1,
+            timestamp: String::new(),
+            screenshot: String::new(),
+            scores: [[1, 2, 0], [3, 4, 0], [0; 3]],
+            recovery: "flagged".to_string(),
+        };
+        row.mark_corrected();
+        assert_eq!(row.recovery, "flagged");
+        row.scores[2] = [5, 0, 0];
+        row.mark_corrected();
+        assert_eq!(row.recovery, RECOVERY_MANUAL);
+        // A row the user confirmed with ✓ is not flagged any more: the edit counts.
+        row.scores[2] = [0; 3];
+        row.recovery = RECOVERY_VERIFIED.to_string();
+        row.mark_corrected();
+        assert_eq!(row.recovery, RECOVERY_MANUAL);
     }
 
     #[test]

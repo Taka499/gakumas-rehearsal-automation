@@ -34,9 +34,9 @@ pub fn crop_region(
 const NATIVE_SIZES: [(u32, u32); 2] = [(720, 1280), (721, 1281)];
 /// Size every other capture is rescaled to before cropping.
 const REFERENCE_SIZE: (u32, u32) = NATIVE_SIZES[0];
-/// Largest accepted difference from the reference aspect ratio (relative). The
-/// window rounds each side to whole pixels, so a small one differs slightly.
-const MAX_ASPECT_ERROR: f32 = 0.02;
+/// Largest accepted difference from the reference aspect ratio (relative):
+/// room for each side being rounded to whole pixels at the smallest window.
+const MAX_ASPECT_ERROR: f32 = 0.005;
 /// Narrowest capture that is read. Below it the models start to return wrong
 /// scores that pass the total check (`ocr::model`'s `ocr_window_size_sweep`).
 const MIN_WIDTH: u32 = 450;
@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn other_shapes_and_tiny_windows_are_rejected() {
-        for (w, h) in [(1000, 1280), (1280, 720), (0, 0), (360, 640)] {
+        for (w, h) in [(720, 1305), (541, 970), (1000, 1280), (1280, 720), (0, 0), (360, 640)] {
             assert!(to_reference_size(&ImageBuffer::new(w, h)).is_err(), "{w}x{h}");
         }
     }
