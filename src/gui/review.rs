@@ -94,7 +94,7 @@ impl ReviewController {
     }
 
     /// Persist the review edits: parse each row's buffers, mark changed rows
-    /// `manual` (partly unread ones stay flagged), rewrite both CSVs, and re-seed the buffers from the saved rows.
+    /// `manual` (flagged ones that still hold a zero stay flagged until ✓), rewrite both CSVs, and re-seed the buffers from the saved rows.
     /// Returns `None` when there is nothing to save or the write failed.
     fn save(&mut self) -> Option<SaveEffects> {
         let review = self.state.as_mut()?;
@@ -118,7 +118,7 @@ impl ReviewController {
             }
             if row_changed {
                 row.scores = new_scores;
-                row.mark_corrected();
+                row.mark_edited();
                 changed += 1;
             }
         }

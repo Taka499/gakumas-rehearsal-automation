@@ -38,11 +38,20 @@ pub struct ReviewRow {
 }
 
 impl ReviewRow {
-    /// Marks the row `manual` after a correction. A flagged row that still has a
-    /// stage without any score stays `flagged`: those zeros mean "not read", and
-    /// clearing the flag would let them into the statistics. An explicit ✓
-    /// (`verified`) still resolves such a row.
-    pub fn mark_corrected(&mut self) {
+    /// Marks the row `manual` after cells were edited in the review window. A
+    /// flagged row that still holds a zero stays `flagged`: the zero may be a
+    /// score that was never read, and only a person can tell it from an empty
+    /// slot. The ✓, which also saves, resolves such a row (docs/adr/0007).
+    pub fn mark_edited(&mut self) {
+        if self.recovery != "flagged" || !self.scores.iter().flatten().any(|&v| v == 0) {
+            self.recovery = RECOVERY_MANUAL.to_string();
+        }
+    }
+
+    /// Marks the row `manual` after whole stages were corrected (label
+    /// overrides, where a zero is an adjudicated empty slot). A flagged row with
+    /// a stage that has no score at all stays `flagged`.
+    pub fn mark_stages_corrected(&mut self) {
         if !self.is_partly_unread() {
             self.recovery = RECOVERY_MANUAL.to_string();
         }
@@ -130,8 +139,8 @@ pub fn load_review_rows(session_dir: &Path) -> Result<Vec<ReviewRow>> {
 /// Rewrites `results.csv` (header + every row) and patches `rehearsal_data.csv`
 /// line-for-line from the same `rows`, in the given order.
 ///
-/// The caller is responsible for having called [`ReviewRow::mark_corrected`] on
-/// rows it changed. Both files are written via a temp file + rename so a crash mid-
+/// The caller is responsible for having marked the rows it changed
+/// ([`ReviewRow::mark_edited`] / [`ReviewRow::mark_stages_corrected`]). Both files are written via a temp file + rename so a crash mid-
 /// write cannot leave a truncated CSV.
 pub fn save_review_rows(session_dir: &Path, rows: &[ReviewRow]) -> Result<()> {
     // results.csv
@@ -281,7 +290,28 @@ mod tests {
     }
 
     #[test]
-    fn partly_corrected_unread_row_stays_flagged() {
+    fn edited_flagged_row_with_a_zero_needs_the_check_mark() {
+        let mut row = ReviewRow {
+            iteration: 1,
+            timestamp: String::new(),
+            screenshot: String::new(),
+            scores: [[1, 0, 0], [2, 0, 0], [3, 0, 0]],
+            recovery: "flagged".to_string(),
+        };
+        row.mark_edited();
+        assert_eq!(row.recovery, "flagged");
+        row.scores = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+        row.mark_edited();
+        assert_eq!(row.recovery, RECOVERY_MANUAL);
+        // ✓ sets `verified` before saving, so the edit then counts, zeros included.
+        row.scores[2] = [7, 8, 0];
+        row.recovery = RECOVERY_VERIFIED.to_string();
+        row.mark_edited();
+        assert_eq!(row.recovery, RECOVERY_MANUAL);
+    }
+
+    #[test]
+    fn row_with_an_unread_stage_stays_flagged_after_stage_corrections() {
         let mut row = ReviewRow {
             iteration: 1,
             timestamp: String::new(),
@@ -289,15 +319,10 @@ mod tests {
             scores: [[1, 2, 0], [3, 4, 0], [0; 3]],
             recovery: "flagged".to_string(),
         };
-        row.mark_corrected();
+        row.mark_stages_corrected();
         assert_eq!(row.recovery, "flagged");
         row.scores[2] = [5, 0, 0];
-        row.mark_corrected();
-        assert_eq!(row.recovery, RECOVERY_MANUAL);
-        // A row the user confirmed with ✓ is not flagged any more: the edit counts.
-        row.scores[2] = [0; 3];
-        row.recovery = RECOVERY_VERIFIED.to_string();
-        row.mark_corrected();
+        row.mark_stages_corrected();
         assert_eq!(row.recovery, RECOVERY_MANUAL);
     }
 

@@ -14,7 +14,7 @@
 //! - values already equal and the row is `flagged`/`repaired` → the row becomes
 //!   `verified` (a human confirmed the recorded value);
 //! - a flagged row with a stage still without scores stays `flagged` in both cases
-//!   (`ReviewRow::mark_corrected`);
+//!   (`ReviewRow::mark_stages_corrected`);
 //! - otherwise the row is left alone, so pressing the button twice changes nothing.
 //!
 //! [`apply_to_sessions`] is the I/O wrapper: it loads each named session with
@@ -139,7 +139,7 @@ pub fn apply_to_rows(rows: &mut [ReviewRow], overrides: &[&Override]) -> RowsOut
         // The row changes when values moved, or when a flagged/repaired recovery
         // becomes verified. A partly unread row stays flagged either way.
         if values_changed {
-            row.mark_corrected();
+            row.mark_stages_corrected();
             out.changed += 1;
         } else if matches!(row.recovery.as_str(), "flagged" | "repaired") && !row.is_partly_unread() {
             row.recovery = RECOVERY_VERIFIED.to_string();
