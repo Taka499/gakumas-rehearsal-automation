@@ -11,7 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use image::{ImageBuffer, Rgba};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,7 @@ use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDev
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
 use super::freshness::{freshness, Freshness};
+use super::hdr::{sdr_white_on_hdr_display, HdrToSdr};
 use super::window::{find_gakumas_window, get_client_area_info};
 
 /// A rectangle to extract from the captured frame, in full-window coordinates
@@ -226,6 +227,10 @@ struct CaptureResources {
     /// session is then reopened at the new size rather than the pool recreated,
     /// so no frame of the old pool can reach a capture.
     pool_size: windows::Graphics::SizeInt32,
+    /// Set when the window is on an HDR display: the frames are then 16-bit
+    /// float and go through this table (`hdr.rs`). Decided when the session
+    /// opens, so switching HDR during a series takes effect with the next one.
+    hdr: Option<HdrToSdr>,
 }
 
 impl Drop for CaptureResources {
@@ -267,6 +272,15 @@ static RESOURCES: Mutex<Option<CaptureResources>> = Mutex::new(None);
 /// series.
 static HOLDERS: AtomicUsize = AtomicUsize::new(0);
 
+/// Whether the newest capture session is on an HDR display.
+static ON_HDR_DISPLAY: AtomicBool = AtomicBool::new(false);
+
+/// Whether the latest capture came from an HDR display, where Windows' Auto HDR
+/// may have changed its brightness curve (`hdr.rs`).
+pub fn captured_on_hdr_display() -> bool {
+    ON_HDR_DISPLAY.load(Ordering::Relaxed)
+}
+
 /// Keeps the capture session open between captures while it lives (an
 /// automation series holds one for its whole run); dropping the last one
 /// releases the session, device and capture item.
@@ -300,7 +314,8 @@ impl Drop for CaptureSessionHold {
 /// The pipeline: (reuse or create) device + capture item + frame pool + session
 /// → wait for a frame delivered at or after this request (see
 /// `freshness.rs`) → copy it to a CPU-readable staging texture → map →
-/// per-pixel BGRA→RGBA crop copy → unmap. The session stays open while a
+/// per-pixel crop copy to 8-bit RGBA (from BGRA, or from 16-bit float on an
+/// HDR display, `hdr.rs`) → unmap. The session stays open while a
 /// [`CaptureSessionHold`] exists and is released after the capture otherwise.
 /// On a failure other than a frame timeout the cached objects are dropped and
 /// the capture is retried once with fresh ones (device loss, a stale item, a
@@ -428,12 +443,26 @@ fn open_session(hwnd: HWND, verbose: bool, phases: &mut PhaseTimes) -> Result<Ca
     let d3d_device = create_direct3d_device(&device)?;
     let item = create_capture_item(hwnd, verbose)?;
     let pool_size = item.Size()?;
+    let white = sdr_white_on_hdr_display(hwnd).unwrap_or_else(|e| {
+        crate::log(&format!("HDR state of the display unknown, capturing as SDR: {e:#}"));
+        None
+    });
+    // One line per series or screenshot, none for one-shot polling captures.
+    if let (Some(white), true) = (white, verbose || HOLDERS.load(Ordering::SeqCst) > 0) {
+        crate::log(&format!("HDR display: capturing in 16-bit, SDR white {:.0} nits", white * 80.0));
+    }
+    let hdr = white.map(HdrToSdr::new);
+    ON_HDR_DISPLAY.store(hdr.is_some(), Ordering::Relaxed);
     phases.add(0, setup);
 
     let start = Instant::now();
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         &d3d_device,
-        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        if hdr.is_some() {
+            DirectXPixelFormat::R16G16B16A16Float
+        } else {
+            DirectXPixelFormat::B8G8R8A8UIntNormalized
+        },
         POOL_BUFFERS,
         pool_size,
     )?;
@@ -495,6 +524,7 @@ fn open_session(hwnd: HWND, verbose: bool, phases: &mut PhaseTimes) -> Result<Ca
         arrived_token,
         newest,
         pool_size,
+        hdr,
     };
     // From here `res`'s Drop closes everything on failure.
     res.session.StartCapture()?;
@@ -571,6 +601,7 @@ fn copy_and_crop(
         std::slice::from_raw_parts(mapped.pData as *const u8, (mapped.RowPitch * desc.Height) as usize)
     };
     let row_pitch = mapped.RowPitch as usize;
+    let pixel_bytes = if res.hdr.is_some() { 8 } else { 4 };
     for y in 0..crop.height {
         let src_y = (crop.y + y) as usize;
         if src_y >= desc.Height as usize {
@@ -581,13 +612,13 @@ fn copy_and_crop(
             if src_x >= desc.Width as usize {
                 break;
             }
-            let offset = src_y * row_pitch + src_x * 4;
-            // BGRA -> RGBA
-            img.put_pixel(
-                x,
-                y,
-                Rgba([src_data[offset + 2], src_data[offset + 1], src_data[offset], src_data[offset + 3]]),
-            );
+            let offset = src_y * row_pitch + src_x * pixel_bytes;
+            let px = &src_data[offset..offset + pixel_bytes];
+            let rgba = match &res.hdr {
+                Some(table) => table.pixel(px),
+                None => [px[2], px[1], px[0], px[3]], // BGRA -> RGBA
+            };
+            img.put_pixel(x, y, Rgba(rgba));
         }
     }
 
@@ -735,6 +766,25 @@ mod live_checks {
         drop(hold);
         assert!(RESOURCES.lock().unwrap().is_none(), "dropping the last hold releases the session");
         println!("LIVE threads ok; session released after the hold");
+    }
+
+    /// What an HDR display does to captures (#25): prints the display's state and
+    /// saves one capture to `GAKUMAS_HDR_OUT` (a PNG path). Run it on the same
+    /// still screen with HDR off, then on, and compare the two pictures.
+    #[test]
+    #[ignore]
+    fn hdr_capture_check() {
+        let hwnd = init();
+        let out = std::env::var("GAKUMAS_HDR_OUT").expect("set GAKUMAS_HDR_OUT");
+        println!("HDR SDR white (units of 80 nits): {:?}", sdr_white_on_hdr_display(hwnd));
+        let _hold = hold_capture_session();
+        capture_gakumas_to_buffer(hwnd).expect("first capture");
+        let started = Instant::now();
+        for _ in 0..50 {
+            capture_gakumas_to_buffer(hwnd).expect("held capture");
+        }
+        println!("HDR full capture avg {:.1} ms", started.elapsed().as_secs_f64() * 20.0);
+        capture_gakumas_to_buffer(hwnd).expect("capture").save(&out).expect("save");
     }
 
     /// Many held captures: capture time and memory must stay flat (M1's comparison).

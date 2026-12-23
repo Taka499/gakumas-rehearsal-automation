@@ -17,6 +17,7 @@ use windows::Win32::Foundation::HWND;
 use crate::automation::config::{AutomationConfig, RelativeRect};
 use crate::automation::input::click_at_relative;
 use crate::capture::region::capture_region;
+use crate::capture::screenshot::captured_on_hdr_display;
 
 /// Which blocking wait expired (see `WaitTimeout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +154,62 @@ pub struct ReferenceImage {
     pub histogram: [f32; 256],
     /// Original image dimensions (width, height)
     pub dimensions: (u32, u32),
+    /// Grayscale pixels in row order, for `shape_match`
+    luma: Vec<f32>,
+}
+
+/// Lowest contrast, relative to the reference, at which a shape match counts.
+/// Below it the button is still fading in or dimmed. Auto HDR raises contrast:
+/// ready buttons measured 1.01-1.09 under it, the dimmed Skip button 0.48-0.69,
+/// and a button faded in to 80 % would be at 0.94.
+const MIN_SHAPE_CONTRAST: f32 = 0.95;
+
+/// How well a captured region shows the reference's button (0.0 to 1.0).
+///
+/// This is the histogram similarity. On an HDR display it is the shape match
+/// when that is higher: Windows' Auto HDR brightens the game by a few percent,
+/// and a histogram of a mostly flat button then shares almost nothing with the
+/// reference (0.17 for the ready Skip button, whose shape matches at 0.99; #25).
+fn button_similarity(region: &ImageBuffer<Rgba<u8>, Vec<u8>>, reference: &ReferenceImage, hdr: bool) -> f32 {
+    let resized = resize_to_match(region, reference.dimensions.0, reference.dimensions.1);
+    let similarity = histogram_similarity(&reference.histogram, &calculate_histogram(&resized));
+    if !hdr {
+        return similarity;
+    }
+    let (shape, contrast) = shape_match(&reference.luma, &luma_pixels(&resized));
+    if shape >= SHAPE_LOG_MIN {
+        crate::log(&format!("HDR button match: histogram {similarity:.3}, shape {shape:.3}, contrast {contrast:.3}"));
+    }
+    if contrast >= MIN_SHAPE_CONTRAST { similarity.max(shape) } else { similarity }
+}
+
+/// Shape matches below this are other pages and are not worth a log line.
+const SHAPE_LOG_MIN: f32 = 0.7;
+
+fn luma_pixels(img: &ImageBuffer<Rgba<u8>, Vec<u8>>) -> Vec<f32> {
+    img.pixels()
+        .map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
+        .collect()
+}
+
+/// Compares two grayscale images of the same size regardless of their overall
+/// brightness: the correlation of their pixels (1.0 = same shape), and the
+/// contrast of `current` relative to `reference` (the slope of the line fitted
+/// through the pixel pairs). A flat image matches nothing.
+fn shape_match(reference: &[f32], current: &[f32]) -> (f32, f32) {
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+    let (mr, mc) = (mean(reference), mean(current));
+    let (mut rr, mut cc, mut rc) = (0.0f32, 0.0f32, 0.0f32);
+    for (r, c) in reference.iter().zip(current) {
+        let (r, c) = (r - mr, c - mc);
+        rr += r * r;
+        cc += c * c;
+        rc += r * c;
+    }
+    if rr <= 0.0 || cc <= 0.0 {
+        return (0.0, 0.0);
+    }
+    (rc / (rr * cc).sqrt(), rc / rr)
 }
 
 /// Information needed to retry a click on the *previous* button during detection polling.
@@ -236,6 +293,7 @@ pub fn load_reference_histogram(path: &Path) -> Result<ReferenceImage> {
     Ok(ReferenceImage {
         histogram: calculate_histogram(&img),
         dimensions,
+        luma: luma_pixels(&img),
     })
 }
 
@@ -322,10 +380,7 @@ pub fn wait_for_loading(
         }
 
         let region_img = capture_region(hwnd, &config.skip_button_region)?;
-        // Resize to match reference dimensions for resolution-independent comparison
-        let resized = resize_to_match(&region_img, ref_img.dimensions.0, ref_img.dimensions.1);
-        let current_hist = calculate_histogram(&resized);
-        let similarity = histogram_similarity(&ref_img.histogram, &current_hist);
+        let similarity = button_similarity(&region_img, ref_img, captured_on_hdr_display());
 
         if similarity >= config.histogram_threshold {
             consecutive_matches += 1;
@@ -437,10 +492,7 @@ pub fn wait_for_result(
         }
 
         let region_img = capture_region(hwnd, &config.end_button_region)?;
-        // Resize to match reference dimensions for resolution-independent comparison
-        let resized = resize_to_match(&region_img, ref_img.dimensions.0, ref_img.dimensions.1);
-        let current_hist = calculate_histogram(&resized);
-        let similarity = histogram_similarity(&ref_img.histogram, &current_hist);
+        let similarity = button_similarity(&region_img, ref_img, captured_on_hdr_display());
 
         if similarity >= config.histogram_threshold {
             consecutive_matches += 1;
@@ -512,10 +564,7 @@ pub fn wait_for_start_page(
         }
 
         let region_img = capture_region(hwnd, &config.start_button_region)?;
-        // Resize to match reference dimensions for resolution-independent comparison
-        let resized = resize_to_match(&region_img, ref_img.dimensions.0, ref_img.dimensions.1);
-        let current_hist = calculate_histogram(&resized);
-        let similarity = histogram_similarity(&ref_img.histogram, &current_hist);
+        let similarity = button_similarity(&region_img, ref_img, captured_on_hdr_display());
 
         if similarity >= config.histogram_threshold {
             consecutive_matches += 1;
@@ -561,9 +610,7 @@ pub fn check_button_similarity(
     ref_img: &ReferenceImage,
 ) -> Result<f32> {
     let region_img = capture_region(hwnd, region)?;
-    let resized = resize_to_match(&region_img, ref_img.dimensions.0, ref_img.dimensions.1);
-    let current_hist = calculate_histogram(&resized);
-    Ok(histogram_similarity(&ref_img.histogram, &current_hist))
+    Ok(button_similarity(&region_img, ref_img, captured_on_hdr_display()))
 }
 
 #[cfg(test)]
@@ -597,5 +644,69 @@ mod timeout_tests {
     fn display_keeps_english_log_text() {
         let t = WaitTimeout { kind: WaitKind::StartPage, limit_ms: 5000 };
         assert_eq!(t.to_string(), "Timeout waiting for rehearsal page after 5000ms");
+    }
+}
+
+#[cfg(test)]
+mod button_match_tests {
+    use super::*;
+
+    type Image = ImageBuffer<Rgba<u8>, Vec<u8>>;
+
+    fn reference(name: &str) -> (Image, ReferenceImage) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("resources/template/rehearsal/{name}_button_ref.png"));
+        (image::open(&path).unwrap().to_rgba8(), load_reference_histogram(&path).unwrap())
+    }
+
+    /// Every channel value through `f`.
+    fn mapped(img: &Image, f: impl Fn(f32) -> f32) -> Image {
+        let mut out = img.clone();
+        for p in out.pixels_mut() {
+            for c in 0..3 {
+                p[c] = f(p[c] as f32).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        out
+    }
+
+    /// Roughly what Auto HDR does to 8-bit values (72 -> 80, 130 -> 144, 207 -> 243).
+    fn auto_hdr(v: f32) -> f32 {
+        v * if v < 150.0 { 1.11 } else { 1.17 }
+    }
+
+    #[test]
+    fn auto_hdr_buttons_match_only_on_an_hdr_display() {
+        let (img, skip) = reference("skip");
+        let seen = mapped(&img, auto_hdr);
+        assert!(button_similarity(&seen, &skip, false) < 0.5, "the histogram alone misses it");
+        assert!(button_similarity(&seen, &skip, true) > 0.95);
+        // Without Auto HDR nothing changes on either display.
+        assert!(button_similarity(&img, &skip, false) > 0.999);
+        assert!(button_similarity(&img, &skip, true) > 0.999);
+    }
+
+    #[test]
+    fn a_button_fading_in_does_not_match_by_shape() {
+        let (img, skip) = reference("skip");
+        for alpha in [0.2, 0.5, 0.8] {
+            let faded = mapped(&img, |v| 100.0 + (v - 100.0) * alpha);
+            assert!(button_similarity(&faded, &skip, true) < 0.85, "alpha {alpha}");
+            let boosted = mapped(&faded, auto_hdr);
+            assert!(button_similarity(&boosted, &skip, true) < 0.85, "alpha {alpha} under Auto HDR");
+        }
+    }
+
+    #[test]
+    fn other_buttons_and_flat_regions_do_not_match_on_an_hdr_display() {
+        let buttons = ["start", "skip", "end"].map(reference);
+        for (i, (img, _)) in buttons.iter().enumerate() {
+            for (j, (_, other)) in buttons.iter().enumerate() {
+                let s = button_similarity(&mapped(img, auto_hdr), other, true);
+                assert_eq!(s >= 0.85, i == j, "image {i} against reference {j}: {s}");
+            }
+        }
+        let flat = Image::from_pixel(158, 51, Rgba([80, 85, 86, 255]));
+        assert!(button_similarity(&flat, &buttons[1].1, true) < 0.85);
     }
 }

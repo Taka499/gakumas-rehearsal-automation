@@ -7,6 +7,7 @@
 //! - Region capture (`capture_region`)
 
 pub mod freshness;
+pub mod hdr;
 pub mod region;
 pub mod screenshot;
 pub mod window;

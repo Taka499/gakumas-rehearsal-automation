@@ -11,6 +11,7 @@ use image::imageops::FilterType;
 use image::{ImageBuffer, Rgba};
 
 use crate::automation::config::RelativeRect;
+use crate::capture::hdr::encode_srgb;
 
 /// Crops a sub-region from an image using relative coordinates.
 ///
@@ -67,6 +68,27 @@ pub fn to_reference_size(
         bail!("capture {w}x{h} is too small to read (at least {MIN_WIDTH} px wide needed)");
     }
     Ok(Cow::Owned(image::imageops::resize(img, rw, rh, RESCALE_FILTER)))
+}
+
+/// A copy with the mid-tones about 20 % darker in linear light and white kept
+/// white: roughly what Windows' Auto HDR adds, taken away again (#25). The
+/// models were trained without Auto HDR and can drop a digit on its brighter
+/// background.
+pub fn undo_auto_hdr_boost(img: &ImageBuffer<Rgba<u8>, Vec<u8>>) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
+    let table: Vec<u8> = (0..=255u8)
+        .map(|v| {
+            let v = f32::from(v) / 255.0;
+            let light = if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            encode_srgb(light / (1.25 - 0.25 * light * light))
+        })
+        .collect();
+    let mut out = img.clone();
+    for px in out.pixels_mut() {
+        for c in 0..3 {
+            px[c] = table[px[c] as usize];
+        }
+    }
+    out
 }
 
 #[cfg(test)]
