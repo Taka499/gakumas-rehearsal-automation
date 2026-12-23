@@ -12,6 +12,23 @@ Format (per docs/EXECPLAN_CHANGELOG_AND_JP_NOTES.md):
 
 # 更新履歴 / Changelog
 
+## v0.13.1 — 2026-12-24
+
+HDRディスプレイや、さまざまなウィンドウサイズでも、ボタンの検出とスコアの読み取りができるようになりました
+
+- Windows の HDR（自動 HDR を含む）がオンのときに、撮影した画面が白く飛び、ボタンの検出やスコアの読み取りに失敗する問題を修正しました
+- ゲームウィンドウの大きさが標準（720×1280）と違っても、幅450px以上ならスコアを読み取れるようになりました。読み取れなかった結果は抜け落ちず、「要確認」として記録されます
+- 「window size kept changing during capture」と表示されて停止することがある問題に対処しました
+- ステージ合計を読み取れない場合や、スコアが合計と合わない場合に、確認なしで正常と記録されることがある問題を修正しました。「要確認」として記録されます
+- ボタン検出用の画像（exe と同じ場所の `resources` フォルダ）が見つからないときは、実行を始めずに、対処方法を案内します。ZIP の中から直接起動した場合や、exe だけを別の場所に移動した場合に起こります
+
+### English
+- HDR displays: captures use 16-bit float frames scaled by the display's SDR white level, instead of clipping under Auto HDR. Buttons are also matched by shape and contrast, and a flagged stage is read again without Auto HDR's brightness boost, used only when the total confirms it (#25).
+- Captures of other sizes are rescaled to 720x1280 before OCR (9:16, at least 450 px wide). An unreadable screenshot becomes a `flagged` row, never a missing one (#21).
+- When frames differ in size from what Windows reports for the window, the capture session is reopened at the frame's size for up to 2 s. Both sizes are logged, and the error is in Japanese (#34).
+- A stage without a usable total, or whose only score contradicts the total, is always `flagged` (#23, #28).
+- A run is refused before any click when a button reference image does not load; the message covers both an exe started inside the ZIP and one moved out of its folder (#24, #38).
+
 ## v0.13.0 — 2026-12-21
 
 アイドル1人分の成績を画像でコピーできるようになり、スコアの読み取りもより正確に、より速くなりました
