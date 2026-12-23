@@ -33,13 +33,13 @@ use crate::automation::references::ButtonReferences;
 use crate::capture::capture_gakumas_to_buffer;
 use crate::capture::screenshot::WindowSizeChanging;
 
-/// The `Error` text for a failed wait or capture. The failures a user can fix by themselves,
-/// an expired limit (`WaitTimeout`) and a window that keeps changing size
+/// The `Error` text for a failed wait or capture. The failures a user can act on,
+/// an expired limit (`WaitTimeout`) and frames that never fit the window
 /// (`WindowSizeChanging`), become pointed Japanese messages; every other
 /// failure keeps the English `"<prefix>: <error>"`.
 fn wait_error_message(prefix: &str, e: &anyhow::Error) -> String {
     if e.is::<WindowSizeChanging>() {
-        return "ゲームウィンドウのサイズが変わり続けたため、画面を撮影できませんでした。サイズを変えずに、もう一度実行してください".to_string();
+        return "ゲーム画面を撮影できませんでした。続行しても繰り返す場合は、「フィードバック」からログを送ってください".to_string();
     }
     match e.downcast_ref::<WaitTimeout>() {
         Some(t) => timeout_message_ja(t),
@@ -899,7 +899,7 @@ mod tests {
         let size = |w| windows::Graphics::SizeInt32 { Width: w, Height: 960 };
         let e = anyhow::Error::new(WindowSizeChanging { session: size(540), frame: size(541) });
         let msg = wait_error_message("Start page wait failed", &e);
-        assert!(msg.starts_with("ゲームウィンドウのサイズ"), "unexpected: {msg}");
+        assert!(msg.starts_with("ゲーム画面を撮影できませんでした"), "unexpected: {msg}");
         assert_eq!(e.to_string(), "window size kept changing during capture (session 540x960, frame 541x960)");
     }
 
@@ -911,7 +911,7 @@ mod tests {
             let ctx = run_to_end(mock, 2, 1);
             match &ctx.state {
                 AutomationState::Error(msg) => {
-                    assert!(msg.starts_with("ゲームウィンドウのサイズ"), "{call}: {msg}")
+                    assert!(msg.starts_with("ゲーム画面を撮影できませんでした"), "{call}: {msg}")
                 }
                 other => panic!("{call}: expected Error, got {other}"),
             }

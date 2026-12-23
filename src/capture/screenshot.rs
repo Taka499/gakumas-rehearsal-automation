@@ -188,7 +188,7 @@ impl std::fmt::Display for FrameTimeout {
 impl std::error::Error for FrameTimeout {}
 
 /// Every session opened for a capture delivered frames of another size, for
-/// [`RESIZE_LIMIT`]: the window is still being resized. Trying again at once
+/// [`RESIZE_LIMIT`]: the game keeps changing its window (the user cannot). Trying again at once
 /// would not help, so it is not retried further.
 #[derive(Debug)]
 pub struct WindowSizeChanging {
