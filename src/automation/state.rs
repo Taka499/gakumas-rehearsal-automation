@@ -31,11 +31,16 @@ use crate::automation::lineup::{compare_lineups, Icon};
 use crate::automation::queue::OcrWorkItem;
 use crate::automation::references::ButtonReferences;
 use crate::capture::capture_gakumas_to_buffer;
+use crate::capture::screenshot::WindowSizeChanging;
 
-/// The `Error` text for a failed wait. An expired limit (`WaitTimeout`, the
-/// only failure a user can fix by themselves) becomes the pointed Japanese
-/// message; every other failure keeps the English `"<prefix>: <error>"`.
+/// The `Error` text for a failed wait or capture. The failures a user can act on,
+/// an expired limit (`WaitTimeout`) and frames that never fit the window
+/// (`WindowSizeChanging`), become pointed Japanese messages; every other
+/// failure keeps the English `"<prefix>: <error>"`.
 fn wait_error_message(prefix: &str, e: &anyhow::Error) -> String {
+    if e.is::<WindowSizeChanging>() {
+        return "ゲーム画面を撮影できませんでした。続行しても繰り返す場合は、「フィードバック」からログを送ってください".to_string();
+    }
     match e.downcast_ref::<WaitTimeout>() {
         Some(t) => timeout_message_ja(t),
         None => format!("{}: {}", prefix, e),
@@ -430,9 +435,9 @@ impl<G: GameOps> AutomationContext<G> {
                     let page = match self.ops.capture_start_page() {
                         Ok(p) => p,
                         Err(e) => {
-                            self.state = AutomationState::Error(format!(
-                                "Failed to capture start page: {}",
-                                e
+                            self.state = AutomationState::Error(wait_error_message(
+                                "Failed to capture start page",
+                                &e,
                             ));
                             return Ok(false);
                         }
@@ -539,7 +544,7 @@ impl<G: GameOps> AutomationContext<G> {
                     Ok(img) => img,
                     Err(e) => {
                         self.state =
-                            AutomationState::Error(format!("Failed to capture: {}", e));
+                            AutomationState::Error(wait_error_message("Failed to capture", &e));
                         return Ok(false);
                     }
                 };
@@ -682,6 +687,9 @@ mod tests {
         wait_start_page: VecDeque<WaitScript>,
         wait_loading: VecDeque<WaitScript>,
         wait_result: VecDeque<WaitScript>,
+        /// The capture call ("capture" or "capture_start_page") during which the
+        /// window keeps changing size.
+        resizing_during: Option<&'static str>,
     }
 
     impl MockGame {
@@ -693,7 +701,17 @@ mod tests {
                 wait_start_page: VecDeque::new(),
                 wait_loading: VecDeque::new(),
                 wait_result: VecDeque::new(),
+                resizing_during: None,
             }
+        }
+
+        fn capture(&mut self, call: &str) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
+            self.calls.push(call.into());
+            if self.resizing_during == Some(call) {
+                let size = |w| windows::Graphics::SizeInt32 { Width: w, Height: 960 };
+                return Err(WindowSizeChanging { session: size(540), frame: size(541) }.into());
+            }
+            Ok(ImageBuffer::new(1, 1))
         }
 
         fn apply(&mut self, script: WaitScript) -> Result<()> {
@@ -743,12 +761,10 @@ mod tests {
             self.apply(s)
         }
         fn capture_result(&mut self) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
-            self.calls.push("capture".into());
-            Ok(ImageBuffer::new(1, 1))
+            self.capture("capture")
         }
         fn capture_start_page(&mut self) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
-            self.calls.push("capture_start_page".into());
-            Ok(ImageBuffer::new(1, 1))
+            self.capture("capture_start_page")
         }
         fn abort_requested(&self) -> bool {
             self.abort
@@ -875,6 +891,30 @@ mod tests {
                 assert!(msg.contains("Loading wait failed"), "unexpected: {msg}")
             }
             other => panic!("expected Error, got {other}"),
+        }
+    }
+
+    #[test]
+    fn a_window_that_keeps_changing_size_gets_a_japanese_message() {
+        let size = |w| windows::Graphics::SizeInt32 { Width: w, Height: 960 };
+        let e = anyhow::Error::new(WindowSizeChanging { session: size(540), frame: size(541) });
+        let msg = wait_error_message("Start page wait failed", &e);
+        assert!(msg.starts_with("ゲーム画面を撮影できませんでした"), "unexpected: {msg}");
+        assert_eq!(e.to_string(), "window size kept changing during capture (session 540x960, frame 541x960)");
+    }
+
+    #[test]
+    fn a_resize_during_either_capture_gets_the_japanese_message() {
+        for call in ["capture_start_page", "capture"] {
+            let mut mock = MockGame::new();
+            mock.resizing_during = Some(call);
+            let ctx = run_to_end(mock, 2, 1);
+            match &ctx.state {
+                AutomationState::Error(msg) => {
+                    assert!(msg.starts_with("ゲーム画面を撮影できませんでした"), "{call}: {msg}")
+                }
+                other => panic!("{call}: expected Error, got {other}"),
+            }
         }
     }
 

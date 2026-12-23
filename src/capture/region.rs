@@ -23,6 +23,11 @@ use super::window::get_client_area_info;
 ///
 /// Returns an ImageBuffer containing the captured region in RGBA format.
 pub fn capture_region(hwnd: HWND, rel_rect: &RelativeRect) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
+    capture_and_crop(hwnd, &|| region_crop(hwnd, rel_rect), false)
+}
+
+/// `rel_rect` of the client area in captured-frame pixels.
+fn region_crop(hwnd: HWND, rel_rect: &RelativeRect) -> Result<CropBox> {
     let (client_rect, client_offset) = get_client_area_info(hwnd)?;
     let client_width = (client_rect.right - client_rect.left) as u32;
     let client_height = (client_rect.bottom - client_rect.top) as u32;
@@ -40,14 +45,10 @@ pub fn capture_region(hwnd: HWND, rel_rect: &RelativeRect) -> Result<ImageBuffer
     let region_height = region_height.min(client_height - region_y).max(1);
 
     // Absolute crop position within the captured frame (client offset + region offset)
-    capture_and_crop(
-        hwnd,
-        CropBox {
-            x: client_offset.x as u32 + region_x,
-            y: client_offset.y as u32 + region_y,
-            width: region_width,
-            height: region_height,
-        },
-        false,
-    )
+    Ok(CropBox {
+        x: client_offset.x as u32 + region_x,
+        y: client_offset.y as u32 + region_y,
+        width: region_width,
+        height: region_height,
+    })
 }

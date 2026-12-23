@@ -21,6 +21,7 @@ use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -70,16 +71,7 @@ pub fn capture_gakumas() -> Result<PathBuf> {
         client_width, client_height, client_offset.x, client_offset.y
     ));
 
-    let img = capture_and_crop(
-        hwnd,
-        CropBox {
-            x: client_offset.x as u32,
-            y: client_offset.y as u32,
-            width: client_width as u32,
-            height: client_height as u32,
-        },
-        true,
-    )?;
+    let img = capture_and_crop(hwnd, &|| client_area(hwnd), true)?;
 
     // Save to file
     crate::log("Saving image...");
@@ -108,20 +100,18 @@ pub fn capture_gakumas() -> Result<PathBuf> {
 /// - Returns the image data instead of saving to file
 /// - Does not log
 pub fn capture_gakumas_to_buffer(hwnd: HWND) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
-    let (client_rect, client_offset) = get_client_area_info(hwnd)?;
-    let client_width = client_rect.right - client_rect.left;
-    let client_height = client_rect.bottom - client_rect.top;
+    capture_and_crop(hwnd, &|| client_area(hwnd), false)
+}
 
-    capture_and_crop(
-        hwnd,
-        CropBox {
-            x: client_offset.x as u32,
-            y: client_offset.y as u32,
-            width: client_width as u32,
-            height: client_height as u32,
-        },
-        false,
-    )
+/// The whole client area (without title bar and borders).
+fn client_area(hwnd: HWND) -> Result<CropBox> {
+    let (client_rect, client_offset) = get_client_area_info(hwnd)?;
+    Ok(CropBox {
+        x: client_offset.x as u32,
+        y: client_offset.y as u32,
+        width: (client_rect.right - client_rect.left) as u32,
+        height: (client_rect.bottom - client_rect.top) as u32,
+    })
 }
 
 /// Capture phases timed for the developer-mode performance monitor
@@ -142,6 +132,10 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// normally gets one within ~16 ms; 60,000 probe requests never waited 100 ms
 /// (`docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` M1).
 const FRESH_LIMIT: Duration = Duration::from_millis(200);
+
+/// How long a capture keeps reopening the session while its frames have another
+/// size than the session (each try takes about 0.1 s).
+const RESIZE_LIMIT: Duration = Duration::from_secs(2);
 
 /// Frame-pool buffers: one held as "newest" by the frame-arrived handler, one free
 /// for Windows to fill.
@@ -193,13 +187,39 @@ impl std::fmt::Display for FrameTimeout {
 
 impl std::error::Error for FrameTimeout {}
 
+/// Every session opened for a capture delivered frames of another size, for
+/// [`RESIZE_LIMIT`]: the game keeps changing its window (the user cannot). Trying again at once
+/// would not help, so it is not retried further.
+#[derive(Debug)]
+pub struct WindowSizeChanging {
+    pub session: SizeInt32,
+    pub frame: SizeInt32,
+}
+
+impl WindowSizeChanging {
+    fn sizes(&self) -> String {
+        format!(
+            "session {}x{}, frame {}x{}",
+            self.session.Width, self.session.Height, self.frame.Width, self.frame.Height
+        )
+    }
+}
+
+impl std::fmt::Display for WindowSizeChanging {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "window size kept changing during capture ({})", self.sizes())
+    }
+}
+
+impl std::error::Error for WindowSizeChanging {}
+
 /// The newest frame the session delivered, with its timestamp (100 ns units on
 /// the `QueryPerformanceCounter` clock) and content size. Written by the
 /// frame-arrived handler on a Windows thread-pool thread, read by captures.
 struct NewestFrame {
     frame: Direct3D11CaptureFrame,
     time: i64,
-    size: windows::Graphics::SizeInt32,
+    size: SizeInt32,
 }
 
 type NewestSlot = Arc<Mutex<Option<NewestFrame>>>;
@@ -226,7 +246,7 @@ struct CaptureResources {
     /// (`GraphicsCaptureItem::Size` keeps reporting the size at creation); the
     /// session is then reopened at the new size rather than the pool recreated,
     /// so no frame of the old pool can reach a capture.
-    pool_size: windows::Graphics::SizeInt32,
+    pool_size: SizeInt32,
     /// Set when the window is on an HDR display: the frames are then 16-bit
     /// float and go through this table (`hdr.rs`). Decided when the session
     /// opens, so switching HDR during a series takes effect with the next one.
@@ -317,7 +337,9 @@ impl Drop for CaptureSessionHold {
 /// per-pixel crop copy to 8-bit RGBA (from BGRA, or from 16-bit float on an
 /// HDR display, `hdr.rs`) → unmap. The session stays open while a
 /// [`CaptureSessionHold`] exists and is released after the capture otherwise.
-/// On a failure other than a frame timeout the cached objects are dropped and
+/// `crop` is asked for just before the copy, so it fits the window as it is then.
+/// On a failure other than a frame timeout or a window that keeps changing size
+/// the cached objects are dropped and
 /// the capture is retried once with fresh ones (device loss, a stale item, a
 /// session that stopped delivering new frames); a failed request always leaves
 /// the cache empty, so the next request rebuilds.
@@ -326,18 +348,19 @@ impl Drop for CaptureSessionHold {
 /// second via `capture_region`, so only the interactive screenshot hotkey logs.
 pub(crate) fn capture_and_crop(
     hwnd: HWND,
-    crop: CropBox,
+    crop: &dyn Fn() -> Result<CropBox>,
     verbose: bool,
 ) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
     let started = Instant::now();
     let mut phases = PhaseTimes::default();
     let mut slot = RESOURCES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut result = capture_with(&mut slot, hwnd, &crop, verbose, &mut phases);
+    let mut result = capture_with(&mut slot, hwnd, crop, verbose, &mut phases);
     if let Err(first) = &result {
         *slot = None;
-        if first.downcast_ref::<FrameTimeout>().is_none() {
+        let final_failure = first.is::<FrameTimeout>() || first.is::<WindowSizeChanging>();
+        if !final_failure {
             crate::log(&format!("Capture failed ({first:#}); retrying with fresh capture objects"));
-            result = capture_with(&mut slot, hwnd, &crop, verbose, &mut phases);
+            result = capture_with(&mut slot, hwnd, crop, verbose, &mut phases);
             if result.is_err() {
                 *slot = None;
             }
@@ -365,17 +388,20 @@ pub(crate) fn capture_and_crop(
 fn capture_with(
     slot: &mut Option<CaptureResources>,
     hwnd: HWND,
-    crop: &CropBox,
+    crop: &dyn Fn() -> Result<CropBox>,
     verbose: bool,
     phases: &mut PhaseTimes,
 ) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
     // Taken before any session is opened, so every frame of a session this
     // request opens is at or after it.
     let request = now_100ns();
-    for _ in 0..2 {
+    // Set by the first frame whose size is not its session's: when that was, and
+    // the size of the newest such frame.
+    let mut mismatch: Option<(Instant, SizeInt32)> = None;
+    loop {
         if slot.as_ref().map_or(true, |r| r.hwnd != hwnd.0 as isize) {
             *slot = None;
-            *slot = Some(open_session(hwnd, verbose, phases)?);
+            *slot = Some(open_session(hwnd, mismatch.map(|(_, size)| size), verbose, phases)?);
         }
         let res = slot.as_ref().expect("capture resources were just created");
         let wait = Instant::now();
@@ -390,26 +416,37 @@ fn capture_with(
             let newest = res.newest.lock().unwrap_or_else(|p| p.into_inner());
             let n = newest.as_ref().ok_or_else(|| anyhow!("frame vanished before copy"))?;
             if n.size == res.pool_size {
-                Some(copy_and_crop(res, &n.frame, crop, verbose))
+                Ok(crop().and_then(|c| copy_and_crop(res, &n.frame, &c, verbose)))
             } else {
-                if verbose {
-                    crate::log(&format!(
-                        "Capture size changed to {}x{}; reopening the capture session",
-                        n.size.Width, n.size.Height
-                    ));
-                }
-                None
+                Err(WindowSizeChanging { session: res.pool_size, frame: n.size })
             }
         };
         phases.add(3, copy);
         match copied {
-            Some(img) => return img,
-            // The window was resized: a new session is sized to the window and
-            // its frames are all after the request.
-            None => *slot = None,
+            Ok(img) => return img,
+            // The window was resized, or Windows reports another size for it than
+            // its frames have (#34): open a session of the frame's size. Its
+            // frames are all after the request.
+            Err(changing) => {
+                let since = match mismatch {
+                    Some((since, _)) => since,
+                    None => {
+                        crate::log(&format!(
+                            "Capture size changed: {}; reopening the capture session",
+                            changing.sizes()
+                        ));
+                        Instant::now()
+                    }
+                };
+                if since.elapsed() >= RESIZE_LIMIT {
+                    crate::log(&format!("Capture given up: {changing}"));
+                    return Err(anyhow::Error::new(changing));
+                }
+                mismatch = Some((since, changing.frame));
+                *slot = None;
+            }
         }
     }
-    Err(anyhow!("window size kept changing during capture"))
 }
 
 /// Waits until the newest delivered frame was delivered at or after `request`
@@ -434,7 +471,15 @@ fn wait_for_fresh_frame(res: &CaptureResources, request: i64) -> Result<()> {
 
 /// Creates the device, capture item, frame pool and a started, borderless
 /// capture session whose handler keeps the newest frame in `newest`.
-fn open_session(hwnd: HWND, verbose: bool, phases: &mut PhaseTimes) -> Result<CaptureResources> {
+///
+/// The session takes frames of `size`, or of the size Windows reports for the
+/// window when that is `None`.
+fn open_session(
+    hwnd: HWND,
+    size: Option<SizeInt32>,
+    verbose: bool,
+    phases: &mut PhaseTimes,
+) -> Result<CaptureResources> {
     let setup = Instant::now();
     if verbose {
         crate::log("Creating D3D11 device and capture item...");
@@ -442,7 +487,10 @@ fn open_session(hwnd: HWND, verbose: bool, phases: &mut PhaseTimes) -> Result<Ca
     let (device, context) = create_d3d11_device()?;
     let d3d_device = create_direct3d_device(&device)?;
     let item = create_capture_item(hwnd, verbose)?;
-    let pool_size = item.Size()?;
+    let pool_size = match size {
+        Some(size) => size,
+        None => item.Size()?,
+    };
     let white = sdr_white_on_hdr_display(hwnd).unwrap_or_else(|e| {
         crate::log(&format!("HDR state of the display unknown, capturing as SDR: {e:#}"));
         None
@@ -785,6 +833,68 @@ mod live_checks {
         }
         println!("HDR full capture avg {:.1} ms", started.elapsed().as_secs_f64() * 20.0);
         capture_gakumas_to_buffer(hwnd).expect("capture").save(&out).expect("save");
+    }
+
+    /// Captures a window of the test's own while it is resized every 40 ms for
+    /// 3 s, then once it is still (#34). No game needed; a small window shows.
+    /// A capture may only fail by giving up after [`RESIZE_LIMIT`], and the still
+    /// window must be captured at its final size.
+    #[test]
+    #[ignore]
+    fn capture_while_resizing_check() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, SetWindowPos, MSG, PM_REMOVE,
+            SWP_NOMOVE, SWP_NOZORDER, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+        unsafe {
+            let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let done = Arc::new(AtomicBool::new(false));
+        let done2 = done.clone();
+        let window = std::thread::spawn(move || unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), windows::core::w!("capture resize check"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 400, 500, None, None, None, None,
+            )
+            .expect("test window");
+            tx.send(hwnd.0 as usize).unwrap();
+            let started = Instant::now();
+            let mut n = 0;
+            while !done2.load(Ordering::Relaxed) {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                if started.elapsed() < Duration::from_secs(3) {
+                    n += 1;
+                    let _ = SetWindowPos(hwnd, None, 0, 0, 400 + n % 50, 500 + n % 50, SWP_NOMOVE | SWP_NOZORDER);
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+        let hwnd = HWND(rx.recv().unwrap() as *mut core::ffi::c_void);
+        let hold = hold_capture_session();
+        let started = Instant::now();
+        let (mut ok, mut gave_up) = (0, 0);
+        while started.elapsed() < Duration::from_millis(3500) {
+            match capture_gakumas_to_buffer(hwnd) {
+                Ok(_) => ok += 1,
+                Err(e) if e.is::<WindowSizeChanging>() => gave_up += 1,
+                Err(e) => println!("RESIZE other failure: {e:#}"),
+            }
+        }
+        // Reopen: a still window sends no new frame to an open session.
+        *RESOURCES.lock().unwrap() = None;
+        let still = capture_gakumas_to_buffer(hwnd).expect("capture of the still window");
+        let area = client_area(hwnd).unwrap();
+        println!("RESIZE while resizing: {ok} captured, {gave_up} given up; still {:?}", still.dimensions());
+        drop(hold);
+        done.store(true, Ordering::Relaxed);
+        window.join().unwrap();
+        assert_eq!(still.dimensions(), (area.width, area.height));
+        assert!(ok > 0, "no capture succeeded while resizing");
     }
 
     /// Many held captures: capture time and memory must stay flat (M1's comparison).
