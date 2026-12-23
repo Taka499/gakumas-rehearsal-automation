@@ -508,6 +508,14 @@ mod tests {
         assert_eq!(stage_from_readings("", "195601").2, Recovery::Flagged);
     }
 
+    #[test]
+    fn readable_row_with_unreadable_total_is_flagged() {
+        // The scores are kept as read for the review, but nothing verified them (#23).
+        for total in ["", "12-"] {
+            assert_eq!(stage_from_readings("9 782 186081", total), ([9, 782, 186081], None, Recovery::Flagged));
+        }
+    }
+
     /// The overlap fixtures the former Tesseract e2e test (`ocr_overlap_recovery_e2e`, removed in M7)
     /// pins, read by the models. Tesseract needed the solver for five of six;
     /// the models read every one directly (`Ok`). Not `#[ignore]`d: no

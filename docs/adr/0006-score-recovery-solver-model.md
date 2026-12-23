@@ -11,3 +11,7 @@ Source: `docs/EXECPLAN_OVERLAP_SCORE_RECOVERY.md` Decision Log and Surprises & D
 ## Amendment (2026-11-27)
 
 The bonus badge is no longer read at all: the OCR models read only the score row and the stage total (`docs/adr/0016`), and the production callers in `src/ocr/model.rs` pass `bonus = None` to `reconcile_stage` / `reconstruct_from_digits`, so the bonus cross-check and `bonus_driven_repair` are dormant (the optional parameter remains, covered by the solver's unit tests). The exhaustive search, total-only checksum and corruption-aware cost stand unchanged. Source: `docs/EXECPLAN_CUSTOM_OCR_MODEL.md` decision D2 (user-approved 2026-11-18).
+
+## Amendment (2026-12-23)
+
+A stage whose total is unreadable or rejected is always `Flagged`, with the scores kept as read. Before, a plausible-looking read without a total was accepted as `Ok` when no bonus contradicted it; once the bonus was no longer read, nothing checked such a stage, and a v0.13.0 session recorded `[9, 782, 186081]` for 907,352 / 67,821 / 186,081 as `Ok`. Measured cost: none of the 18,546 stages in the 6,182-row replay set and none of 36,045 stages logged by live model-only runs lacked a total, so no correct row is newly flagged there. Source: issue #23.
