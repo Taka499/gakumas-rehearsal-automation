@@ -2,8 +2,9 @@
 //!
 //! They are loaded together before a run starts. If any is missing, the run is
 //! refused: without them the automation cannot tell the pages apart and would
-//! click blindly. The usual cause is starting the exe from inside the release
-//! ZIP, where Windows extracts only the exe to a temporary folder.
+//! click blindly. The usual causes are starting the exe from inside the release
+//! ZIP, where Windows extracts only the exe to a temporary folder, and moving
+//! only the exe out of its folder.
 
 use std::path::{Path, PathBuf};
 
@@ -67,7 +68,7 @@ impl std::fmt::Display for ReferencesUnavailable {
             .collect();
         write!(
             f,
-            "ボタン判定用の画像を読み込めないため、開始できません（{}）。ZIPをすべて展開してから、展開先のフォルダにあるexeを起動してください",
+            "ボタン判定用の画像を読み込めないため、開始できません（{}）。exeと同じ場所に「resources」フォルダが必要です。ZIPをすべて展開し、exeだけを移動せずに起動してください",
             names.join("、")
         )
     }
@@ -102,14 +103,14 @@ mod tests {
     }
 
     #[test]
-    fn exe_alone_in_a_folder_is_refused_with_the_zip_message() {
+    fn exe_alone_in_a_folder_is_refused_with_what_to_do() {
         let dir = tempfile::tempdir().unwrap();
         let err = ButtonReferences::load(dir.path(), &AutomationConfig::default())
             .err()
             .expect("no images: must be refused");
         assert_eq!(
             err.to_string(),
-            "ボタン判定用の画像を読み込めないため、開始できません（start_button_ref.png、skip_button_ref.png、end_button_ref.png）。ZIPをすべて展開してから、展開先のフォルダにあるexeを起動してください"
+            "ボタン判定用の画像を読み込めないため、開始できません（start_button_ref.png、skip_button_ref.png、end_button_ref.png）。exeと同じ場所に「resources」フォルダが必要です。ZIPをすべて展開し、exeだけを移動せずに起動してください"
         );
     }
 
