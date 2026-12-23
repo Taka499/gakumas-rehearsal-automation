@@ -11,7 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use image::{ImageBuffer, Rgba};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -272,6 +272,15 @@ static RESOURCES: Mutex<Option<CaptureResources>> = Mutex::new(None);
 /// series.
 static HOLDERS: AtomicUsize = AtomicUsize::new(0);
 
+/// Whether the newest capture session is on an HDR display.
+static ON_HDR_DISPLAY: AtomicBool = AtomicBool::new(false);
+
+/// Whether the latest capture came from an HDR display, where Windows' Auto HDR
+/// may have changed its brightness curve (`hdr.rs`).
+pub fn captured_on_hdr_display() -> bool {
+    ON_HDR_DISPLAY.load(Ordering::Relaxed)
+}
+
 /// Keeps the capture session open between captures while it lives (an
 /// automation series holds one for its whole run); dropping the last one
 /// releases the session, device and capture item.
@@ -443,6 +452,7 @@ fn open_session(hwnd: HWND, verbose: bool, phases: &mut PhaseTimes) -> Result<Ca
         crate::log(&format!("HDR display: capturing in 16-bit, SDR white {:.0} nits", white * 80.0));
     }
     let hdr = white.map(HdrToSdr::new);
+    ON_HDR_DISPLAY.store(hdr.is_some(), Ordering::Relaxed);
     phases.add(0, setup);
 
     let start = Instant::now();
