@@ -14,6 +14,7 @@ pub mod label_overrides;
 pub mod lineup;
 pub mod ocr_worker;
 pub mod queue;
+pub mod references;
 pub mod results_edit;
 pub mod runner;
 pub mod session_meta;

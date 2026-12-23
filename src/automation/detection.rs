@@ -228,11 +228,10 @@ fn maybe_retry_click(
 /// Loads a reference image from disk and returns its histogram and dimensions.
 ///
 /// The dimensions are stored so captured regions can be resized to match,
-/// enabling resolution-independent histogram comparison.
+/// enabling resolution-independent histogram comparison. The error gives the
+/// cause only: the caller names the file, without the user's full path.
 pub fn load_reference_histogram(path: &Path) -> Result<ReferenceImage> {
-    let img = image::open(path)
-        .map_err(|e| anyhow!("Failed to load reference image {}: {}", path.display(), e))?
-        .to_rgba8();
+    let img = image::open(path)?.to_rgba8();
     let dimensions = (img.width(), img.height());
     Ok(ReferenceImage {
         histogram: calculate_histogram(&img),
@@ -288,7 +287,7 @@ pub fn save_end_button_reference(hwnd: HWND, config: &AutomationConfig, path: &P
 /// Phase 1: Wait for Skip button to appear (histogram matches reference image)
 /// Phase 2: Wait for Skip button to become enabled (brightness exceeds threshold)
 ///
-/// If no reference image exists, falls back to brightness-only detection.
+/// `ref_img` is the Skip button reference.
 ///
 /// `abort` is polled inside the wait loops; when it returns true the wait ends
 /// with an error (injected by the caller so this module has no dependency on
@@ -296,6 +295,7 @@ pub fn save_end_button_reference(hwnd: HWND, config: &AutomationConfig, path: &P
 pub fn wait_for_loading(
     hwnd: HWND,
     config: &AutomationConfig,
+    ref_img: &ReferenceImage,
     click_retry: Option<ClickRetryInfo<'_>>,
     abort: &dyn Fn() -> bool,
 ) -> Result<()> {
@@ -304,93 +304,60 @@ pub fn wait_for_loading(
     let mut retries_used: u32 = 0;
     let last_click_time = Instant::now();
 
-    // Try to load reference histogram
-    let ref_path = crate::paths::get_exe_dir().join(&config.skip_button_reference);
-
-    let reference = if ref_path.exists() {
-        match load_reference_histogram(&ref_path) {
-            Ok(ref_img) => {
-                crate::log(&format!(
-                    "Loaded Skip button reference from {} ({}x{})",
-                    crate::paths::relative_display(&ref_path),
-                    ref_img.dimensions.0,
-                    ref_img.dimensions.1
-                ));
-                Some(ref_img)
-            }
-            Err(e) => {
-                crate::log(&format!(
-                    "Warning: Failed to load reference image: {}. Using brightness-only detection.",
-                    e
-                ));
-                None
-            }
+    // Phase 1: Wait for Skip button to appear
+    crate::log("Phase 1: Waiting for Skip button to appear...");
+    let confirm_needed = config.detection_confirm_count.max(1);
+    let mut consecutive_matches: u32 = 0;
+    loop {
+        if abort() {
+            return Err(anyhow!("Abort requested"));
         }
-    } else {
-        crate::log(&format!(
-            "Warning: Reference image {} not found. Using brightness-only detection.",
-            crate::paths::relative_display(&ref_path)
-        ));
-        crate::log("Hint: Use 'Capture Skip Reference' from tray menu to create it.");
-        None
-    };
 
-    // Phase 1: Wait for Skip button to appear (if reference exists)
-    if let Some(ref ref_img) = reference {
-        crate::log("Phase 1: Waiting for Skip button to appear...");
-        let confirm_needed = config.detection_confirm_count.max(1);
-        let mut consecutive_matches: u32 = 0;
-        loop {
-            if abort() {
-                return Err(anyhow!("Abort requested"));
+        if start.elapsed() > timeout {
+            return Err(WaitTimeout {
+                kind: WaitKind::Loading,
+                limit_ms: config.loading_timeout_ms,
             }
+            .into());
+        }
 
-            if start.elapsed() > timeout {
-                return Err(WaitTimeout {
-                    kind: WaitKind::Loading,
-                    limit_ms: config.loading_timeout_ms,
-                }
-                .into());
+        let region_img = capture_region(hwnd, &config.skip_button_region)?;
+        // Resize to match reference dimensions for resolution-independent comparison
+        let resized = resize_to_match(&region_img, ref_img.dimensions.0, ref_img.dimensions.1);
+        let current_hist = calculate_histogram(&resized);
+        let similarity = histogram_similarity(&ref_img.histogram, &current_hist);
+
+        if similarity >= config.histogram_threshold {
+            consecutive_matches += 1;
+            crate::log(&format!(
+                "Phase 1: similarity = {:.3} - match {}/{} (threshold = {:.3})",
+                similarity, consecutive_matches, confirm_needed, config.histogram_threshold
+            ));
+            if consecutive_matches >= confirm_needed {
+                crate::log("Skip button detected (histogram match confirmed)");
+                break;
             }
-
-            let region_img = capture_region(hwnd, &config.skip_button_region)?;
-            // Resize to match reference dimensions for resolution-independent comparison
-            let resized = resize_to_match(&region_img, ref_img.dimensions.0, ref_img.dimensions.1);
-            let current_hist = calculate_histogram(&resized);
-            let similarity = histogram_similarity(&ref_img.histogram, &current_hist);
-
-            if similarity >= config.histogram_threshold {
-                consecutive_matches += 1;
+        } else {
+            if consecutive_matches > 0 {
                 crate::log(&format!(
-                    "Phase 1: similarity = {:.3} - match {}/{} (threshold = {:.3})",
-                    similarity, consecutive_matches, confirm_needed, config.histogram_threshold
+                    "Phase 1: similarity = {:.3} - match streak reset (threshold = {:.3})",
+                    similarity, config.histogram_threshold
                 ));
-                if consecutive_matches >= confirm_needed {
-                    crate::log("Skip button detected (histogram match confirmed)");
-                    break;
-                }
             } else {
-                if consecutive_matches > 0 {
-                    crate::log(&format!(
-                        "Phase 1: similarity = {:.3} - match streak reset (threshold = {:.3})",
-                        similarity, config.histogram_threshold
-                    ));
-                } else {
-                    crate::log(&format!(
-                        "Phase 1: similarity = {:.3} (threshold = {:.3})",
-                        similarity, config.histogram_threshold
-                    ));
-                }
-                consecutive_matches = 0;
-
-                // Retry previous button click if needed (only in Phase 1)
-                if let Some(ref retry_info) = click_retry {
-                    maybe_retry_click(retry_info, last_click_time.elapsed(), &mut retries_used);
-                }
+                crate::log(&format!(
+                    "Phase 1: similarity = {:.3} (threshold = {:.3})",
+                    similarity, config.histogram_threshold
+                ));
             }
+            consecutive_matches = 0;
 
-            std::thread::sleep(Duration::from_millis(100));
+            // Retry previous button click if needed (only in Phase 1)
+            if let Some(ref retry_info) = click_retry {
+                maybe_retry_click(retry_info, last_click_time.elapsed(), &mut retries_used);
+            }
         }
+
+        std::thread::sleep(Duration::from_millis(100));
     }
 
     // Phase 2: Wait for Skip button to become enabled (brightness)
@@ -436,15 +403,14 @@ pub fn measure_region_brightness(hwnd: HWND, config: &AutomationConfig) -> Resul
 
 /// Waits for the result page to appear by detecting the "終了" (End) button.
 ///
-/// Uses histogram comparison against a reference image of the End button region.
+/// Uses histogram comparison against `ref_img`, the End button reference.
 /// Returns Ok(()) when the End button is detected, or Err on timeout or abort.
-///
-/// If no reference image exists, falls back to a fixed delay.
 ///
 /// `abort` is polled inside the wait loop; see `wait_for_loading`.
 pub fn wait_for_result(
     hwnd: HWND,
     config: &AutomationConfig,
+    ref_img: &ReferenceImage,
     click_retry: Option<ClickRetryInfo<'_>>,
     abort: &dyn Fn() -> bool,
 ) -> Result<()> {
@@ -452,49 +418,6 @@ pub fn wait_for_result(
     let timeout = Duration::from_millis(config.result_timeout_ms);
     let mut retries_used: u32 = 0;
     let last_click_time = Instant::now();
-
-    // Try to load reference histogram
-    let ref_path = crate::paths::get_exe_dir().join(&config.end_button_reference);
-
-    let reference = if ref_path.exists() {
-        match load_reference_histogram(&ref_path) {
-            Ok(ref_img) => {
-                crate::log(&format!(
-                    "Loaded End button reference from {} ({}x{})",
-                    crate::paths::relative_display(&ref_path),
-                    ref_img.dimensions.0,
-                    ref_img.dimensions.1
-                ));
-                Some(ref_img)
-            }
-            Err(e) => {
-                crate::log(&format!(
-                    "Warning: Failed to load End button reference: {}. Using fixed delay.",
-                    e
-                ));
-                None
-            }
-        }
-    } else {
-        crate::log(&format!(
-            "Warning: End button reference {} not found. Using fixed delay.",
-            crate::paths::relative_display(&ref_path)
-        ));
-        crate::log("Hint: Use 'Capture End Reference' from tray menu to create it.");
-        None
-    };
-
-    // If no reference, use fixed delay fallback
-    if reference.is_none() {
-        crate::log(&format!(
-            "Waiting {} ms for result page (no reference image)...",
-            config.capture_delay_ms
-        ));
-        std::thread::sleep(Duration::from_millis(config.capture_delay_ms));
-        return Ok(());
-    }
-
-    let ref_img = reference.unwrap();
 
     // Wait for End button to appear (histogram comparison)
     crate::log("Waiting for End button to appear (result page)...");
@@ -555,15 +478,14 @@ pub fn wait_for_result(
 
 /// Waits for the rehearsal start page to appear by detecting the "開始する" (Start) button.
 ///
-/// Uses histogram comparison against a reference image of the Start button region.
+/// Uses histogram comparison against `ref_img`, the Start button reference.
 /// Returns Ok(()) when the Start button is detected, or Err on timeout or abort.
-///
-/// If no reference image exists, returns immediately (assumes page is ready).
 ///
 /// `abort` is polled inside the wait loop; see `wait_for_loading`.
 pub fn wait_for_start_page(
     hwnd: HWND,
     config: &AutomationConfig,
+    ref_img: &ReferenceImage,
     click_retry: Option<ClickRetryInfo<'_>>,
     abort: &dyn Fn() -> bool,
 ) -> Result<()> {
@@ -571,44 +493,6 @@ pub fn wait_for_start_page(
     let timeout = Duration::from_millis(config.loading_timeout_ms);
     let mut retries_used: u32 = 0;
     let last_click_time = Instant::now();
-
-    // Try to load reference histogram
-    let ref_path = crate::paths::get_exe_dir().join(&config.start_button_reference);
-
-    let reference = if ref_path.exists() {
-        match load_reference_histogram(&ref_path) {
-            Ok(ref_img) => {
-                crate::log(&format!(
-                    "Loaded Start button reference from {} ({}x{})",
-                    crate::paths::relative_display(&ref_path),
-                    ref_img.dimensions.0,
-                    ref_img.dimensions.1
-                ));
-                Some(ref_img)
-            }
-            Err(e) => {
-                crate::log(&format!(
-                    "Warning: Failed to load Start button reference: {}. Skipping page detection.",
-                    e
-                ));
-                None
-            }
-        }
-    } else {
-        crate::log(&format!(
-            "Warning: Start button reference {} not found. Skipping page detection.",
-            crate::paths::relative_display(&ref_path)
-        ));
-        crate::log("Hint: Use 'Capture Start Reference' from tray menu to create it.");
-        None
-    };
-
-    // If no reference, skip detection (assume we're on the right page)
-    if reference.is_none() {
-        return Ok(());
-    }
-
-    let ref_img = reference.unwrap();
 
     // Wait for Start button to appear (histogram comparison)
     crate::log("Waiting for Start button to appear (rehearsal page)...");

@@ -16,6 +16,7 @@ use crate::automation::csv_writer::init_csv;
 use crate::automation::ocr_worker::run_ocr_worker;
 use crate::automation::queue::create_work_queue;
 use crate::automation::lineup::FileLineupGate;
+use crate::automation::references::ButtonReferences;
 use crate::automation::state::{reset_abort_flag, AutomationContext, AutomationState, LiveGame};
 use crate::capture::find_gakumas_window;
 
@@ -187,6 +188,7 @@ fn progress_update(f: impl FnOnce(&mut Progress)) {
 /// # Errors
 /// Returns an error if:
 /// - Automation is already running
+/// - A button reference image cannot be loaded (nothing is clicked or written)
 /// - Game window cannot be found
 pub fn start_automation(max_iterations: Option<u32>) -> Result<()> {
     let iterations = max_iterations.unwrap_or(DEFAULT_ITERATIONS);
@@ -248,6 +250,18 @@ fn start_automation_inner(
         return Err(anyhow!("Automation is already running"));
     }
 
+    // Without its reference images a run cannot tell the pages apart, so it
+    // must stop here: before any click, session folder or cleared live score.
+    let config = get_config().clone();
+    let references = match ButtonReferences::load(crate::paths::get_exe_dir(), &config) {
+        Ok(references) => references,
+        Err(e) => {
+            AUTOMATION_RUNNING.store(false, Ordering::SeqCst);
+            crate::log(&format!("Not starting: {}", e.log_detail()));
+            return Err(e.into());
+        }
+    };
+
     reset_abort_flag();
     // Clear the previous run's outcome so the GUI never reads a stale result.
     progress_update(|p| p.last_outcome = None);
@@ -261,7 +275,6 @@ fn start_automation_inner(
         }
     };
 
-    let config = get_config().clone();
     let is_resume = existing_session.is_some();
 
     let session_dir = match existing_session {
@@ -359,7 +372,8 @@ fn start_automation_inner(
         // (docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md).
         let _capture_session = crate::capture::hold_capture_session();
         run_automation_loop(
-            hwnd, config, iterations, start_iteration, screenshot_dir, csv_path, prior_total,
+            hwnd, config, references, iterations, start_iteration, screenshot_dir, csv_path,
+            prior_total,
         );
         AUTOMATION_RUNNING.store(false, Ordering::SeqCst);
         crate::log("Automation thread finished");
@@ -373,6 +387,7 @@ fn start_automation_inner(
 fn run_automation_loop(
     hwnd: windows::Win32::Foundation::HWND,
     config: crate::automation::config::AutomationConfig,
+    references: ButtonReferences,
     max_iterations: u32,
     start_iteration: u32,
     screenshot_dir: PathBuf,
@@ -402,7 +417,7 @@ fn run_automation_loop(
         config.icon_regions,
         config.lineup_match_threshold,
     );
-    let game = LiveGame::new(hwnd, config);
+    let game = LiveGame::new(hwnd, config, references);
     let mut ctx = AutomationContext::new(
         game, max_iterations, start_iteration, sender, screenshot_dir, Box::new(gate),
     );
@@ -529,6 +544,17 @@ pub use crate::automation::state::request_abort;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The test executable's folder holds no reference images, like an exe
+    /// started from inside the ZIP.
+    #[test]
+    fn start_without_reference_images_is_refused_before_anything_happens() {
+        crate::automation::config::init_config_for_test(Default::default());
+        let err = start_automation(Some(1)).expect_err("must be refused");
+        assert!(err.to_string().contains("ZIPをすべて展開"), "{err}");
+        assert!(!is_automation_running());
+        assert!(get_progress().session_path.is_none());
+    }
 
     // NOTE: `LIVE_SCORES` is process-global. This is the only test that touches it;
     // it clears the buffer at the top so it is self-contained even if other tests in

@@ -23,12 +23,13 @@ use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
 
 use crate::automation::config::{AutomationConfig, RelativeRect};
 use crate::automation::detection::{
-    load_reference_histogram, timeout_message_ja, wait_for_loading, wait_for_result,
-    wait_for_start_page, ClickRetryInfo, ReferenceImage, WaitTimeout,
+    timeout_message_ja, wait_for_loading, wait_for_result, wait_for_start_page, ClickRetryInfo,
+    WaitTimeout,
 };
 use crate::automation::input::click_at_relative;
 use crate::automation::lineup::{compare_lineups, Icon};
 use crate::automation::queue::OcrWorkItem;
+use crate::automation::references::ButtonReferences;
 use crate::capture::capture_gakumas_to_buffer;
 
 /// The `Error` text for a failed wait. An expired limit (`WaitTimeout`, the
@@ -175,30 +176,15 @@ pub trait LineupGate {
 pub struct LiveGame {
     hwnd: HWND,
     config: AutomationConfig,
-    /// Pre-loaded Start button reference for post-click verification
-    start_button_ref: Option<ReferenceImage>,
-    /// Pre-loaded Skip button reference for post-click verification
-    skip_button_ref: Option<ReferenceImage>,
-    /// Pre-loaded End button reference for post-click verification
-    end_button_ref: Option<ReferenceImage>,
+    /// Button reference images: what the waits look for, and what a click retry
+    /// checks is still on screen.
+    references: ButtonReferences,
 }
 
 impl LiveGame {
-    /// Creates the production game driver, pre-loading button reference images.
-    pub fn new(hwnd: HWND, config: AutomationConfig) -> Self {
-        let exe_dir = crate::paths::get_exe_dir();
-
-        let start_button_ref = load_ref_image(&exe_dir, &config.start_button_reference, "Start");
-        let skip_button_ref = load_ref_image(&exe_dir, &config.skip_button_reference, "Skip");
-        let end_button_ref = load_ref_image(&exe_dir, &config.end_button_reference, "End");
-
-        Self {
-            hwnd,
-            config,
-            start_button_ref,
-            skip_button_ref,
-            end_button_ref,
-        }
+    /// Creates the production game driver.
+    pub fn new(hwnd: HWND, config: AutomationConfig, references: ButtonReferences) -> Self {
+        Self { hwnd, config, references }
     }
 
     /// Clicks at a relative position after re-focusing the window.
@@ -245,45 +231,45 @@ impl GameOps for LiveGame {
 
     fn wait_for_start_page(&mut self, retry_end_click: bool) -> Result<()> {
         let click_retry = if retry_end_click {
-            self.end_button_ref.as_ref().map(|ref_img| ClickRetryInfo {
+            Some(ClickRetryInfo {
                 hwnd: self.hwnd,
                 button_x: self.config.end_button.x,
                 button_y: self.config.end_button.y,
                 button_region: &self.config.end_button_region,
-                ref_img,
+                ref_img: &self.references.end,
                 histogram_threshold: self.config.histogram_threshold,
                 max_retries: self.config.max_click_retries,
             })
         } else {
             None
         };
-        wait_for_start_page(self.hwnd, &self.config, click_retry, &abort_flag)
+        wait_for_start_page(self.hwnd, &self.config, &self.references.start, click_retry, &abort_flag)
     }
 
     fn wait_for_loading(&mut self) -> Result<()> {
-        let click_retry = self.start_button_ref.as_ref().map(|ref_img| ClickRetryInfo {
+        let click_retry = Some(ClickRetryInfo {
             hwnd: self.hwnd,
             button_x: self.config.start_button.x,
             button_y: self.config.start_button.y,
             button_region: &self.config.start_button_region,
-            ref_img,
+            ref_img: &self.references.start,
             histogram_threshold: self.config.histogram_threshold,
             max_retries: self.config.max_click_retries,
         });
-        wait_for_loading(self.hwnd, &self.config, click_retry, &abort_flag)
+        wait_for_loading(self.hwnd, &self.config, &self.references.skip, click_retry, &abort_flag)
     }
 
     fn wait_for_result(&mut self) -> Result<()> {
-        let click_retry = self.skip_button_ref.as_ref().map(|ref_img| ClickRetryInfo {
+        let click_retry = Some(ClickRetryInfo {
             hwnd: self.hwnd,
             button_x: self.config.skip_button.x,
             button_y: self.config.skip_button.y,
             button_region: &self.config.skip_button_region,
-            ref_img,
+            ref_img: &self.references.skip,
             histogram_threshold: self.config.histogram_threshold,
             max_retries: self.config.max_click_retries,
         });
-        wait_for_result(self.hwnd, &self.config, click_retry, &abort_flag)
+        wait_for_result(self.hwnd, &self.config, &self.references.end, click_retry, &abort_flag)
     }
 
     fn capture_result(&mut self) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
@@ -638,35 +624,6 @@ impl<G: GameOps> AutomationContext<G> {
             AutomationState::Error(msg) => format!("Error: {}", msg),
             AutomationState::Aborted => "Aborted".to_string(),
             _ => format!("{}/{} - {}", self.current_iteration, self.max_iterations, self.state),
-        }
-    }
-}
-
-/// Tries to load a reference image for post-click verification.
-/// Returns None with a log message if the image doesn't exist or fails to load.
-fn load_ref_image(
-    exe_dir: &std::path::Path,
-    relative_path: &str,
-    button_name: &str,
-) -> Option<ReferenceImage> {
-    let path = exe_dir.join(relative_path);
-    if !path.exists() {
-        return None;
-    }
-    match load_reference_histogram(&path) {
-        Ok(ref_img) => {
-            crate::log(&format!(
-                "Pre-loaded {} button reference for click verification",
-                button_name
-            ));
-            Some(ref_img)
-        }
-        Err(e) => {
-            crate::log(&format!(
-                "Warning: Failed to load {} button reference: {}",
-                button_name, e
-            ));
-            None
         }
     }
 }
