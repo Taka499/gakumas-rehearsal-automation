@@ -33,7 +33,7 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
-use super::freshness::{freshness, Freshness};
+use super::freshness::{freshness, take_fresh, Freshness};
 use super::hdr::{sdr_white_on_hdr_display, HdrToSdr};
 use super::window::{find_gakumas_window, get_client_area_info};
 use super::worker::{drop_within, Worker, WorkerStuck};
@@ -335,7 +335,7 @@ unsafe impl Send for CaptureResources {}
 /// time. In v0.13.0 and v0.13.1 a `FrameArrived` handler took the frames on a Windows
 /// thread while the capturing thread copied one, and on Windows 10 captures then
 /// blocked forever (#41). Callers (the automation thread, the screenshot hotkey,
-/// the calibration tools) wait at most [`CAPTURE_LIMIT`].
+/// the calibration tools) take turns, each waiting at most [`CAPTURE_LIMIT`] for its own.
 static CAPTURE: Worker<Option<CaptureResources>> = Worker::new();
 
 /// Closes the cached capture objects, waiting at most [`CLOSE_LIMIT`].
@@ -540,29 +540,37 @@ fn capture_with(
 fn wait_for_fresh_frame(res: &CaptureResources, request: i64) -> Result<Frame> {
     let waiting = Instant::now();
     loop {
-        let taken = match res.pool.TryGetNextFrame() {
-            Ok(frame) => Some(Frame(frame)),
-            // An empty pool is an "error" that carries a success code.
-            Err(e) if e.code().is_ok() => None,
-            Err(e) => return Err(e.into()),
-        };
-        if let Some(frame) = &taken {
-            res.last_frame.set(Some(frame.0.SystemRelativeTime()?.Duration));
+        let (fresh, newest) = take_fresh(request, || next_frame(&res.pool))?;
+        if newest.is_some() {
+            res.last_frame.set(newest);
         }
-        let state = freshness(request, res.last_frame.get(), waiting.elapsed(), FRESH_LIMIT, FRAME_TIMEOUT);
-        match (state, taken) {
-            (Freshness::Use, Some(frame)) => return Ok(frame),
-            (Freshness::Stale, _) => {
+        if let Some(frame) = fresh {
+            return Ok(frame);
+        }
+        match freshness(request, res.last_frame.get(), waiting.elapsed(), FRESH_LIMIT, FRAME_TIMEOUT) {
+            Freshness::Stale => {
                 return Err(anyhow!(
                     "no frame newer than the request within {} ms",
                     FRESH_LIMIT.as_millis()
                 ))
             }
-            (Freshness::TimedOut, _) => return Err(anyhow::Error::new(FrameTimeout)),
-            // An older frame: the next one may already be there.
-            (_, Some(_)) => {}
-            (_, None) => std::thread::sleep(Duration::from_millis(1)),
+            Freshness::TimedOut => return Err(anyhow::Error::new(FrameTimeout)),
+            // `Use` cannot happen: a fresh frame was returned above.
+            Freshness::Wait | Freshness::Use => std::thread::sleep(Duration::from_millis(1)),
         }
+    }
+}
+
+/// The pool's next frame with its delivery time, or `None` when it is empty.
+fn next_frame(pool: &Direct3D11CaptureFramePool) -> Result<Option<(i64, Frame)>> {
+    match pool.TryGetNextFrame() {
+        Ok(frame) => {
+            let frame = Frame(frame);
+            Ok(Some((frame.0.SystemRelativeTime()?.Duration, frame)))
+        }
+        // An empty pool is an "error" that carries a success code.
+        Err(e) if e.code().is_ok() => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 

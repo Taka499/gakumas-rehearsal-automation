@@ -15,65 +15,62 @@ type Job<S> = Box<dyn FnOnce(&mut S) + Send>;
 #[derive(Debug, PartialEq, Eq)]
 pub struct WorkerStuck;
 
-/// The running thread's job queue, and which thread it is.
-struct Running<S> {
-    generation: u64,
-    jobs: Sender<Job<S>>,
-}
-
 /// See the module text. `S` is created on the thread and never leaves it, so it
 /// need not be `Send`.
 pub struct Worker<S> {
-    /// The current thread (if any) and the generation of the next one.
-    state: Mutex<(Option<Running<S>>, u64)>,
+    /// Held by the caller whose job is running. The others wait here, so a
+    /// caller's limit covers its own job and never one queued before it.
+    turn: Mutex<()>,
+    /// The current thread's job queue, if one is running.
+    jobs: Mutex<Option<Sender<Job<S>>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl<S: Default + 'static> Worker<S> {
     pub const fn new() -> Self {
-        Self { state: Mutex::new((None, 0)) }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, (Option<Running<S>>, u64)> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        Self { turn: Mutex::new(()), jobs: Mutex::new(None) }
     }
 
     /// Runs `job` on the thread, starting one if needed, and returns its result.
-    /// `limit` includes the time spent waiting for jobs queued before it.
+    /// Callers take turns, so each waits at most `limit` for its own job, after
+    /// at most the limits of the callers before it.
     pub fn run<T: Send + 'static>(
         &self,
         limit: Duration,
         job: impl FnOnce(&mut S) -> T + Send + 'static,
     ) -> Result<T, WorkerStuck> {
+        let _turn = lock(&self.turn);
         let (reply, answer) = channel();
-        let generation = self.send(Box::new(move |s| {
+        self.send(Box::new(move |s| {
             let _ = reply.send(job(s));
         }));
         answer.recv_timeout(limit).map_err(|_| {
-            // Abandon this thread, unless another caller already has. If it ever
-            // gets free again, it finds its queue closed, drops its state and ends.
-            let mut state = self.lock();
-            if state.0.as_ref().is_some_and(|r| r.generation == generation) {
-                state.0 = None;
-            }
+            // Abandon the thread: nobody else can have replaced it during this
+            // turn. If it ever gets free again, it finds its queue closed, drops
+            // its state and ends.
+            *lock(&self.jobs) = None;
             WorkerStuck
         })
     }
 
     /// Queues `job` without waiting for it. Does nothing when no thread runs,
-    /// since there is then no state to work on.
+    /// since there is then no state to work on. Meant for short jobs: the time
+    /// one takes counts towards the limit of the next `run`.
     pub fn post(&self, job: impl FnOnce(&mut S) + Send + 'static) {
-        if let Some(running) = &self.lock().0 {
-            let _ = running.jobs.send(Box::new(job));
+        if let Some(jobs) = &*lock(&self.jobs) {
+            let _ = jobs.send(Box::new(job));
         }
     }
 
-    /// Queues `job`, on a new thread if none is running, and returns the
-    /// thread's generation.
-    fn send(&self, mut job: Job<S>) -> u64 {
-        let mut state = self.lock();
-        if let Some(running) = &state.0 {
-            match running.jobs.send(job) {
-                Ok(()) => return running.generation,
+    /// Queues `job`, on a new thread if none is running.
+    fn send(&self, mut job: Job<S>) {
+        let mut current = lock(&self.jobs);
+        if let Some(jobs) = &*current {
+            match jobs.send(job) {
+                Ok(()) => return,
                 // The thread died (a job panicked): give the job to a new one.
                 Err(returned) => job = returned.0,
             }
@@ -86,9 +83,7 @@ impl<S: Default + 'static> Worker<S> {
             }
         });
         let _ = jobs.send(job);
-        let generation = state.1;
-        *state = (Some(Running { generation, jobs }), generation + 1);
-        generation
+        *current = Some(jobs);
     }
 }
 
@@ -132,22 +127,31 @@ mod tests {
     }
 
     #[test]
-    fn a_late_timeout_does_not_abandon_the_new_thread() {
+    fn a_caller_behind_a_stuck_job_gets_its_own_time_on_a_new_thread() {
         let w = std::sync::Arc::new(Worker::<u32>::new());
         let (_never, blocked) = channel::<()>();
         let w2 = w.clone();
         let (started, has_started) = channel();
         let first = std::thread::spawn(move || {
-            w2.run(SHORT, move |_| { let _ = started.send(()); let _ = blocked.recv(); })
+            w2.run(SHORT * 4, move |_| { let _ = started.send(()); let _ = blocked.recv(); })
         });
         has_started.recv().unwrap();
-        // Queued behind the stuck job, and times out after it.
-        let w3 = w.clone();
-        let second = std::thread::spawn(move || w3.run(SHORT * 6, |n| *n));
+        assert_eq!(w.run(SHORT, |n| *n), Ok(0));
         assert_eq!(first.join().unwrap(), Err(WorkerStuck));
+    }
+
+    #[test]
+    fn waiting_for_another_callers_job_does_not_use_up_the_limit() {
+        let w = std::sync::Arc::new(Worker::<u32>::new());
         w.run(LONG, |n| *n = 7).unwrap();
-        assert_eq!(second.join().unwrap(), Err(WorkerStuck));
-        assert_eq!(w.run(LONG, |n| *n), Ok(7), "the new thread and its state survive");
+        let w2 = w.clone();
+        let (started, has_started) = channel();
+        let first = std::thread::spawn(move || {
+            w2.run(LONG, move |_| { let _ = started.send(()); std::thread::sleep(SHORT * 4); })
+        });
+        has_started.recv().unwrap();
+        assert_eq!(w.run(SHORT, |n| *n), Ok(7), "same thread, with its state");
+        assert_eq!(first.join().unwrap(), Ok(()));
     }
 
     #[test]

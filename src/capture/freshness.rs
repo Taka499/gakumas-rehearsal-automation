@@ -23,6 +23,24 @@ pub enum Freshness {
     TimedOut,
 }
 
+/// Takes frame times, oldest first, from `next` until one is at or after
+/// `request_time`, and returns that one and the time of the newest taken. Older
+/// ones are dropped. Taking all that are there before [`freshness`] judges the
+/// wait keeps an old frame from hiding a fresh one queued behind it.
+pub fn take_fresh<F, E>(
+    request_time: i64,
+    mut next: impl FnMut() -> Result<Option<(i64, F)>, E>,
+) -> Result<(Option<F>, Option<i64>), E> {
+    let mut newest = None;
+    while let Some((time, frame)) = next()? {
+        newest = Some(time);
+        if time >= request_time {
+            return Ok((Some(frame), newest));
+        }
+    }
+    Ok((None, newest))
+}
+
 /// Decides what a request made at `request_time` does, given the timestamp of the
 /// newest delivered frame (`None` if none has arrived since the session started)
 /// and how long it has waited so far.
@@ -64,6 +82,14 @@ mod tests {
         assert_eq!(freshness(1_000, Some(999), ms(0), LIMIT, TIMEOUT), Freshness::Wait);
         assert_eq!(freshness(1_000, Some(999), ms(99), LIMIT, TIMEOUT), Freshness::Wait);
         assert_eq!(freshness(1_000, Some(999), ms(100), LIMIT, TIMEOUT), Freshness::Stale);
+    }
+
+    #[test]
+    fn a_fresh_frame_behind_old_ones_is_taken_and_later_ones_left() {
+        let mut queue = vec![(998, 'a'), (999, 'b'), (1_000, 'c'), (1_001, 'd')].into_iter();
+        assert_eq!(take_fresh(1_000, || Ok::<_, ()>(queue.next())), Ok((Some('c'), Some(1_000))));
+        assert_eq!(queue.next(), Some((1_001, 'd')));
+        assert_eq!(take_fresh(2_000, || Ok::<_, ()>(None::<(i64, char)>)), Ok((None, None)));
     }
 
     #[test]
