@@ -335,7 +335,7 @@ unsafe impl Send for CaptureResources {}
 /// time. In v0.13.0 and v0.13.1 a `FrameArrived` handler took the frames on a Windows
 /// thread while the capturing thread copied one, and on Windows 10 captures then
 /// blocked forever (#41). Callers (the automation thread, the screenshot hotkey,
-/// the calibration tools) take turns, each waiting at most [`CAPTURE_LIMIT`] for its own.
+/// the calibration tools) take turns, each waiting at most [`CAPTURE_LIMIT`] for its turn and again for its capture.
 static CAPTURE: Worker<Option<CaptureResources>> = Worker::new();
 
 /// Closes the cached capture objects, waiting at most [`CLOSE_LIMIT`].

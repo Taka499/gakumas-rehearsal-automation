@@ -6,12 +6,13 @@
 //! unit-tested without a window.
 
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 type Job<S> = Box<dyn FnOnce(&mut S) + Send>;
 
-/// The job did not finish within its limit (or its thread died).
+/// The job did not finish within its limit (or its thread died), or its turn did
+/// not come within the same limit, and then it never ran.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WorkerStuck;
 
@@ -29,20 +30,33 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Locks `mutex`, or gives up after `limit`.
+fn lock_within<T>(mutex: &Mutex<T>, limit: Duration) -> Option<MutexGuard<'_, T>> {
+    let started = Instant::now();
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) if started.elapsed() >= limit => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
 impl<S: Default + 'static> Worker<S> {
     pub const fn new() -> Self {
         Self { turn: Mutex::new(()), jobs: Mutex::new(None) }
     }
 
     /// Runs `job` on the thread, starting one if needed, and returns its result.
-    /// Callers take turns, so each waits at most `limit` for its own job, after
-    /// at most the limits of the callers before it.
+    /// Callers take turns: each waits at most `limit` for its turn, and then at
+    /// most `limit` for its job.
     pub fn run<T: Send + 'static>(
         &self,
         limit: Duration,
         job: impl FnOnce(&mut S) -> T + Send + 'static,
     ) -> Result<T, WorkerStuck> {
-        let _turn = lock(&self.turn);
+        let _turn = lock_within(&self.turn, limit).ok_or(WorkerStuck)?;
         let (reply, answer) = channel();
         self.send(Box::new(move |s| {
             let _ = reply.send(job(s));
@@ -101,7 +115,6 @@ pub fn drop_within<T: Send + 'static>(value: T, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     const LONG: Duration = Duration::from_secs(5);
     const SHORT: Duration = Duration::from_millis(50);
@@ -127,16 +140,33 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_does_not_come_ends_the_wait_and_leaves_the_running_job_alone() {
+        let w = std::sync::Arc::new(Worker::<u32>::new());
+        w.run(LONG, |n| *n = 7).unwrap();
+        let w2 = w.clone();
+        let (started, has_started) = channel();
+        let (go_on, blocked) = channel::<()>();
+        let first = std::thread::spawn(move || {
+            w2.run(LONG, move |_| { let _ = started.send(()); let _ = blocked.recv(); })
+        });
+        has_started.recv().unwrap();
+        assert_eq!(w.run(SHORT, |n| *n = 8), Err(WorkerStuck));
+        go_on.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), Ok(()));
+        assert_eq!(w.run(LONG, |n| *n), Ok(7), "same thread; the refused job never ran");
+    }
+
+    #[test]
     fn a_caller_behind_a_stuck_job_gets_its_own_time_on_a_new_thread() {
         let w = std::sync::Arc::new(Worker::<u32>::new());
         let (_never, blocked) = channel::<()>();
         let w2 = w.clone();
         let (started, has_started) = channel();
         let first = std::thread::spawn(move || {
-            w2.run(SHORT * 4, move |_| { let _ = started.send(()); let _ = blocked.recv(); })
+            w2.run(SHORT * 2, move |_| { let _ = started.send(()); let _ = blocked.recv(); })
         });
         has_started.recv().unwrap();
-        assert_eq!(w.run(SHORT, |n| *n), Ok(0));
+        assert_eq!(w.run(SHORT * 10, |n| *n), Ok(0));
         assert_eq!(first.join().unwrap(), Err(WorkerStuck));
     }
 
@@ -147,10 +177,12 @@ mod tests {
         let w2 = w.clone();
         let (started, has_started) = channel();
         let first = std::thread::spawn(move || {
-            w2.run(LONG, move |_| { let _ = started.send(()); std::thread::sleep(SHORT * 4); })
+            w2.run(LONG, move |_| { let _ = started.send(()); std::thread::sleep(SHORT * 6); })
         });
         has_started.recv().unwrap();
-        assert_eq!(w.run(SHORT, |n| *n), Ok(7), "same thread, with its state");
+        // Turn and job together take longer than the limit; each alone does not.
+        let slow = |n: &mut u32| { std::thread::sleep(SHORT * 6); *n };
+        assert_eq!(w.run(SHORT * 9, slow), Ok(7), "same thread, with its state");
         assert_eq!(first.join().unwrap(), Ok(()));
     }
 
