@@ -1495,10 +1495,7 @@ impl GuiApp {
         match hotkey_id {
             HOTKEY_SCREENSHOT => {
                 crate::log("Hotkey: Screenshot (Ctrl+Shift+S)");
-                match crate::capture::capture_gakumas() {
-                    Ok(path) => crate::log(&format!("Screenshot saved: {}", path.display())),
-                    Err(e) => crate::log(&format!("Screenshot failed: {}", e)),
-                }
+                crate::capture::capture_gakumas_in_background();
             }
             HOTKEY_ABORT => {
                 if is_automation_running() {
