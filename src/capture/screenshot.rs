@@ -155,9 +155,11 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a capture waits for a frame delivered at or after its request
 /// before giving up on the session and opening a new one (D4). The game
 /// delivers ~60 frames per second even on static screens, so a request
-/// normally gets one within ~16 ms; 60,000 probe requests never waited 100 ms
-/// (`docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` M1).
-const FRESH_LIMIT: Duration = Duration::from_millis(200);
+/// normally gets one within ~16 ms. It stutters now and then: gaps of up to
+/// 470 ms were measured on 2026-12-25, each followed by a frame of the same
+/// session. The limit is well above that, because closing a session is a
+/// suspected hang on Windows 10 (#41); until then it was 200 ms.
+const FRESH_LIMIT: Duration = Duration::from_secs(1);
 
 /// How long a capture keeps reopening the session while its frames have another
 /// size than the session (each try takes about 0.1 s).
