@@ -2,8 +2,12 @@
 //! who has never seen the app (docs/EXECPLAN_SHARE_COLUMN_CARD.md).
 //!
 //! Header: portrait, stage (`ステージ2`), run count. Below it the column's box plot
-//! and a histogram of its runs on one scale, the name and full value of each part
-//! beside them, and the average under a rule.
+//! and a histogram of its runs on one scale, and beside them the name and full value
+//! of each part. The average stands among them in score order, larger and in a box
+//! of its own; a diamond marks it in the box plot and beside its name.
+//!
+//! With a portrait the card is square, and the average is never at its edge:
+//! Discord crops the pictures of a message with several to about squares.
 
 use super::charts::{
     draw_box, rgb_to_rgba, BoxStrokes, ColumnIcon, BOX_HALF_WIDTH, CAP_HALF_WIDTH, STAGE_COLORS,
@@ -22,13 +26,9 @@ const MARGIN: i32 = 32;
 /// Header height without a portrait; with one, the portrait's height.
 const TEXT_HEADER_H: i32 = 56;
 /// From the header to the top of the box plot.
-const HEADER_GAP: i32 = 44;
-const PLOT_H: i32 = 460;
-/// From the bottom of the box plot to the centre of the average's row; the rule
-/// is halfway.
-const MEAN_GAP: i32 = 72;
-/// From the average's centre to the bottom edge.
-const FOOTER_H: i32 = 48;
+const HEADER_GAP: i32 = 36;
+/// Makes the card with a portrait (96 px high) as high as it is wide.
+const PLOT_H: i32 = 444;
 
 /// Width of the box. The area it is drawn in is wider, by the share of a column
 /// the box leaves free.
@@ -48,10 +48,26 @@ const NAME_PX: u32 = 30;
 const VALUE_PX: u32 = 36;
 /// Smallest distance between the centres of two rows of text.
 const ROW_GAP: f32 = 46.0;
+/// The same between the average's row and the next.
+const MEAN_ROW_GAP: f32 = 59.0;
+
+/// The average's box: its left and right edge and its height.
+const MEAN_BOX_X: (i32, i32) = (312, 620);
+const MEAN_BOX_H: i32 = 66;
+/// Centre of the diamond before the average's name, and the name's left edge.
+const MEAN_KEY_X: i32 = 334;
+const MEAN_NAME_X: i32 = 354;
+const MEAN_VALUE_PX: u32 = 48;
+/// Widest value beside the name; a wider one, from a mistyped score, is drawn smaller.
+const MEAN_VALUE_W: i32 = 190;
+/// From the diamond's centre to its corners, and its outline.
+const DIAMOND_R: f32 = 13.0;
+const DIAMOND_OUTLINE: f32 = 3.0;
+/// How strong the stage's colour is behind the average.
+const MEAN_BOX_OPACITY: f64 = 0.22;
 
 const INK: RGBColor = RGBColor(30, 30, 30);
 const LEADER_COLOR: RGBColor = RGBColor(170, 170, 170);
-const RULE_COLOR: RGBColor = RGBColor(220, 220, 220);
 
 /// Renders the share card of one column: `(width, height, rgba_bytes)`. `scores`
 /// are the runs `col` was calculated from.
@@ -64,9 +80,7 @@ pub fn render_column_card_rgba(
     let icon = icon.filter(|(w, h, _)| *w > 0 && *h > 0);
     let header_h = icon.map_or(TEXT_HEADER_H, |(_, h, _)| *h as i32);
     let plot_top = MARGIN + header_h + HEADER_GAP;
-    let plot_bottom = plot_top + PLOT_H;
-    let mean_y = plot_bottom + MEAN_GAP;
-    let height = (mean_y + FOOTER_H) as u32;
+    let height = (plot_top + PLOT_H + MARGIN) as u32;
 
     let mut rgb = vec![0u8; (CARD_W * height * 3) as usize];
     {
@@ -74,12 +88,10 @@ pub fn render_column_card_rgba(
         root.fill(&WHITE).context("Failed to fill card background")?;
         draw_header(&root, col, icon, MARGIN + header_h / 2)?;
 
-        let parts = draw_column_box(&root, col, plot_top)?;
-        let true_ys: Vec<f32> = parts.iter().map(|p| p.y as f32).collect();
-        let text_ys = spread_labels(&true_ys, ROW_GAP, plot_top as f32, (plot_bottom - 1) as f32);
+        let (parts, mean_at) = draw_column_box(&root, col, plot_top)?;
+        let (text_ys, mean_y) = row_ys(col, &parts.each_ref().map(|p| p.y), mean_at.1, plot_top);
         for (part, text_y) in parts.iter().zip(text_ys) {
-            let text_y = text_y.round() as i32;
-            // Runs behind the histogram's bars, which are drawn after it.
+            // Shows through the histogram's bars, which are drawn over it.
             root.draw(&PathElement::new(
                 vec![
                     (part.right + 8, part.y),
@@ -92,13 +104,8 @@ pub fn render_column_card_rgba(
             draw_row(&root, part.name, part.value, text_y)?;
         }
         draw_histogram(&root, col, scores, plot_top)?;
-
-        let rule_y = plot_bottom + MEAN_GAP / 2;
-        root.draw(&PathElement::new(
-            vec![(NAME_X, rule_y), (CARD_W as i32 - MARGIN, rule_y)],
-            RULE_COLOR.stroke_width(2),
-        ))?;
-        draw_row(&root, "平均", col.mean, mean_y)?;
+        draw_diamond(&root, stage_index(col), mean_at)?;
+        draw_mean_row(&root, col, mean_y)?;
         root.present().context("Failed to render share card")?;
     }
     Ok((CARD_W, height, rgb_to_rgba(&rgb)))
@@ -110,6 +117,21 @@ struct Part {
     value: f64,
     y: i32,
     right: i32,
+}
+
+/// Heights of the text rows: the five parts' (at `part_ys`, top to bottom) and the
+/// average's (at `mean_y`), which goes between 最大 and 最小 in score order.
+fn row_ys(col: &ColumnStats, part_ys: &[i32; 5], mean_y: i32, plot_top: i32) -> ([i32; 5], i32) {
+    let above = [col.quartile_3, col.median, col.quartile_1].iter().filter(|v| **v > col.mean).count();
+    let at = 1 + above;
+    let mut ys: Vec<f32> = part_ys.iter().map(|y| *y as f32).collect();
+    ys.insert(at, mean_y as f32);
+    let gaps: Vec<f32> =
+        (1..ys.len()).map(|i| if i == at || i == at + 1 { MEAN_ROW_GAP } else { ROW_GAP }).collect();
+    let bottom = (plot_top + PLOT_H - 1) as f32;
+    let mut rows = spread_labels(&ys, &gaps, plot_top as f32, bottom);
+    let mean_row = rows.remove(at).round() as i32;
+    (std::array::from_fn(|i| rows[i].round() as i32), mean_row)
 }
 
 /// The scores the plot's bottom and top stand for.
@@ -143,8 +165,9 @@ fn draw_histogram(
         let in_box = (col.quartile_1..=col.quartile_3).contains(&middle);
         root.draw(&Rectangle::new(
             [(BARS_X, edge(i + 1) + 1), (BARS_X + length, edge(i) - 1)],
-            // Solid, so the leaders behind do not show through.
-            blend_on_white(color, if in_box { 0.5 } else { 0.25 }).filled(),
+            // See-through, so a leader is one unbroken line: behind solid bars it
+            // would show only where it falls in the gap between two.
+            color.mix(if in_box { 0.5 } else { 0.25 }).filled(),
         ))?;
     }
     Ok(())
@@ -170,12 +193,13 @@ fn stage_index(col: &ColumnStats) -> usize {
     col.stage.saturating_sub(1).min(2)
 }
 
-/// Draws the box plot with its top at `top`; returns its parts from top to bottom.
+/// Draws the box plot with its top at `top`; returns its parts from top to bottom,
+/// and where the average is on it.
 fn draw_column_box(
     root: &DrawingArea<BitMapBackend, Shift>,
     col: &ColumnStats,
     top: i32,
-) -> Result<[Part; 5]> {
+) -> Result<([Part; 5], (i32, i32))> {
     let (low, high) = score_range(col);
     let area_x = MARGIN - (BOX_AREA_W - BOX_W) / 2;
     let area = root.clone().shrink((area_x, top), (BOX_AREA_W, PLOT_H));
@@ -198,13 +222,14 @@ fn draw_column_box(
             false => part(name, value, CAP_HALF_WIDTH),
         }
     };
-    Ok([
+    let parts = [
         cap("最大", col.max as f64, col.quartile_3),
         part("Q3", col.quartile_3, BOX_HALF_WIDTH),
         part("中央", col.median, BOX_HALF_WIDTH),
         part("Q1", col.quartile_1, BOX_HALF_WIDTH),
         cap("最小", col.min as f64, col.quartile_1),
-    ])
+    ];
+    Ok((parts, chart.backend_coord(&(0.5, col.mean))))
 }
 
 /// Portrait, stage and run count, vertically centred on `y`.
@@ -245,6 +270,82 @@ fn draw_row(
     draw_text(root, &format_thousands(value), style, HPos::Right, (right, y))
 }
 
+/// The average's row: the diamond that marks it in the box plot, its name and its
+/// value, in a box of the stage's colour centred on `y`.
+fn draw_mean_row(root: &DrawingArea<BitMapBackend, Shift>, col: &ColumnStats, y: i32) -> Result<()> {
+    let stage = stage_index(col);
+    let (left, right) = MEAN_BOX_X;
+    let centre = ((left + right) / 2, y);
+    let half = ((right - left) as f32 / 2.0, MEAN_BOX_H as f32 / 2.0);
+    let radius = 12.0;
+    let rounded = |dx: f32, dy: f32| {
+        let (x, y) = (dx.abs() - half.0 + radius, dy.abs() - half.1 + radius);
+        x.max(0.0).hypot(y.max(0.0)) + x.max(y).min(0.0) - radius
+    };
+    let fill = blend_on_white(STAGE_COLORS[stage], MEAN_BOX_OPACITY);
+    draw_shape(root, centre, half, (fill, STAGE_COLORS[stage], 3.0), rounded)?;
+    draw_diamond(root, stage, (MEAN_KEY_X, y))?;
+    let name_font = (fonts::TEXT, NAME_PX, FontStyle::Bold);
+    draw_text(root, "平均", name_font, HPos::Left, (MEAN_NAME_X, y))?;
+    let value = format_thousands(col.mean);
+    let value_font = (fonts::NUMBER, mean_value_px(&value)?, FontStyle::Bold);
+    draw_text(root, &value, value_font, HPos::Right, (CARD_W as i32 - MARGIN, y))
+}
+
+/// Font size at which the average's `value` fits beside its name.
+fn mean_value_px(value: &str) -> Result<u32> {
+    let font = (fonts::NUMBER, MEAN_VALUE_PX, FontStyle::Bold).into_font();
+    let (w, _) = font.box_size(value).context("Failed to measure the average")?;
+    Ok(match w as i32 > MEAN_VALUE_W {
+        true => (MEAN_VALUE_PX as i32 * MEAN_VALUE_W / w as i32) as u32,
+        false => MEAN_VALUE_PX,
+    })
+}
+
+/// The mark of the average: a white diamond outlined in a dark shade of the stage's
+/// colour, so it stands out from the box, the bars and the red median line.
+fn draw_diamond(
+    root: &DrawingArea<BitMapBackend, Shift>,
+    stage: usize,
+    centre: (i32, i32),
+) -> Result<()> {
+    let shape = |dx: f32, dy: f32| (dx.abs() + dy.abs() - DIAMOND_R) / std::f32::consts::SQRT_2;
+    let colors = (WHITE, darker(STAGE_COLORS[stage]), DIAMOND_OUTLINE);
+    draw_shape(root, centre, (DIAMOND_R, DIAMOND_R), colors, shape)
+}
+
+fn darker(color: RGBColor) -> RGBColor {
+    let shade = |c: u8| (c as f32 * 0.62).round() as u8;
+    RGBColor(shade(color.0), shade(color.1), shade(color.2))
+}
+
+/// Draws a shape with smooth edges, which plotters' own polygons lack. `distance`
+/// gives how far a point, relative to `centre`, is outside the shape's edge
+/// (negative inside); `half` is half the shape's width and height, and `colors` its
+/// fill, its outline and the outline's width.
+fn draw_shape(
+    root: &DrawingArea<BitMapBackend, Shift>,
+    centre: (i32, i32),
+    half: (f32, f32),
+    colors: (RGBColor, RGBColor, f32),
+    distance: impl Fn(f32, f32) -> f32,
+) -> Result<()> {
+    let (fill, outline, width) = colors;
+    let (w, h) = (half.0.ceil() as i32 + 1, half.1.ceil() as i32 + 1);
+    for dy in -h..=h {
+        for dx in -w..=w {
+            let d = distance(dx as f32, dy as f32);
+            for (color, edge) in [(outline, 0.0), (fill, -width)] {
+                let covered = (edge - d + 0.5).clamp(0.0, 1.0);
+                if covered > 0.0 {
+                    root.draw_pixel((centre.0 + dx, centre.1 + dy), &color.mix(covered as f64))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Draws `text` with its capitals and digits vertically centred on `at.1`.
 fn draw_text(
     root: &DrawingArea<BitMapBackend, Shift>,
@@ -258,16 +359,21 @@ fn draw_text(
     Ok(())
 }
 
-/// Moves text rows apart so each is at least `min_gap` from the next, within
+/// Moves text rows apart so row `i + 1` is at least `gaps[i]` from row `i`, within
 /// `[top, bottom]`, keeping their order (`ys` ascends). Rows that are already
 /// far enough apart stay where they are; a crowded group spreads evenly around
 /// its own middle.
-fn spread_labels(ys: &[f32], min_gap: f32, top: f32, bottom: f32) -> Vec<f32> {
-    // With i·gap taken off row i, "at least min_gap apart" becomes "ascending",
-    // and the nearest ascending sequence averages each run that descends.
+fn spread_labels(ys: &[f32], gaps: &[f32], top: f32, bottom: f32) -> Vec<f32> {
+    // How far below the first row each row is when all are as close as allowed.
+    let mut offsets = vec![0.0f32];
+    for gap in gaps {
+        offsets.push(offsets[offsets.len() - 1] + gap);
+    }
+    // With its offset taken off each row, "at least the gap apart" becomes
+    // "ascending", and the nearest ascending sequence averages each run that descends.
     let mut groups: Vec<(f32, usize)> = Vec::new(); // (mean, rows)
-    for (i, y) in ys.iter().enumerate() {
-        let mut group = (y - i as f32 * min_gap, 1);
+    for (y, offset) in ys.iter().zip(&offsets) {
+        let mut group = (y - offset, 1);
         while let Some(prev) = groups.last().copied().filter(|prev| prev.0 > group.0) {
             groups.pop();
             let rows = prev.1 + group.1;
@@ -276,12 +382,12 @@ fn spread_labels(ys: &[f32], min_gap: f32, top: f32, bottom: f32) -> Vec<f32> {
         }
         groups.push(group);
     }
-    let last = bottom - ys.len().saturating_sub(1) as f32 * min_gap;
+    let last = bottom - offsets[offsets.len() - 1];
     groups
         .into_iter()
         .flat_map(|(mean, rows)| std::iter::repeat(mean).take(rows))
-        .enumerate()
-        .map(|(i, y)| y.min(last).max(top) + i as f32 * min_gap)
+        .zip(&offsets)
+        .map(|(y, offset)| y.min(last).max(top) + offset)
         .collect()
 }
 
@@ -316,14 +422,14 @@ mod tests {
     #[test]
     fn spread_labels_leaves_separated_rows_alone() {
         let ys = [10.0, 60.0, 110.0, 200.0];
-        for (got, want) in spread_labels(&ys, 50.0, 0.0, 300.0).iter().zip(ys) {
+        for (got, want) in spread_labels(&ys, &[50.0; 3], 0.0, 300.0).iter().zip(ys) {
             assert!((got - want).abs() < 0.001, "{got} moved from {want}");
         }
     }
 
     #[test]
     fn spread_labels_spreads_a_crowd_around_its_middle_and_moves_nothing_else() {
-        let got = spread_labels(&[0.0, 148.0, 150.0, 152.0, 300.0], 40.0, 0.0, 300.0);
+        let got = spread_labels(&[0.0, 148.0, 150.0, 152.0, 300.0], &[40.0; 4], 0.0, 300.0);
         for (got, want) in got.iter().zip([0.0, 110.0, 150.0, 190.0, 300.0]) {
             assert!((got - want).abs() < 0.001, "{got}, want {want}");
         }
@@ -332,12 +438,67 @@ mod tests {
     #[test]
     fn spread_labels_stays_in_bounds_and_in_order() {
         for ys in [[0.0f32; 5], [300.0; 5], [0.0, 1.0, 2.0, 299.0, 300.0], [290.0, 291.0, 292.0, 299.0, 300.0]] {
-            let got = spread_labels(&ys, 46.0, 0.0, 300.0);
+            let got = spread_labels(&ys, &[46.0; 4], 0.0, 300.0);
             assert_eq!(got.len(), 5);
             assert!(got[0] >= -0.001 && got[4] <= 300.001, "{ys:?} → {got:?}");
             assert!(got.windows(2).all(|w| w[1] - w[0] >= 45.999), "{ys:?} → {got:?}");
         }
-        assert!(spread_labels(&[], 46.0, 0.0, 300.0).is_empty());
+        assert!(spread_labels(&[], &[], 0.0, 300.0).is_empty());
+    }
+
+    #[test]
+    fn spread_labels_keeps_each_rows_own_gap() {
+        let got = spread_labels(&[150.0; 3], &[40.0, 70.0], 0.0, 300.0);
+        for (got, want) in got.iter().zip([100.0, 140.0, 210.0]) {
+            assert!((got - want).abs() < 0.001, "{got}, want {want}");
+        }
+    }
+
+    #[test]
+    fn the_average_stands_in_score_order_between_max_and_min() {
+        // Skewed up (mean above Q3), skewed down (below Q1), and all equal.
+        let up = [vec![100_000; 90], vec![2_000_000; 10]].concat();
+        let down = [vec![100_000; 10], vec![2_000_000; 90]].concat();
+        for (scores, above) in [(up, 1), (down, 4), (vec![500_000; 3], 1)] {
+            let col = column(&scores);
+            let (parts, mean) = row_ys(&col, &[100, 101, 102, 103, 104], 102, 100);
+            assert_eq!(parts.iter().filter(|y| **y < mean).count(), above, "{parts:?}, {mean}");
+            for y in parts {
+                assert!((y - mean).abs() >= MEAN_ROW_GAP as i32 - 1, "{parts:?}, {mean}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_card_with_a_portrait_is_square() {
+        let scores = [400_000, 500_000, 700_000];
+        let (w, h, _) = render_column_card_rgba(&column(&scores), &scores, Some(&portrait())).unwrap();
+        assert_eq!(w, h);
+    }
+
+    #[test]
+    fn the_same_diamond_marks_the_average_in_the_plot_and_beside_its_name() {
+        // Mean far from the median, so nothing else is behind the diamond's middle.
+        let scores = [vec![100_000; 60], vec![900_000; 40]].concat();
+        let col = column(&scores);
+        let (w, _, rgba) = render_column_card_rgba(&col, &scores, None).unwrap();
+        let px = |x: i32, y: i32| {
+            let i = ((y * w as i32 + x) * 4) as usize;
+            RGBColor(rgba[i], rgba[i + 1], rgba[i + 2])
+        };
+        let top = MARGIN + TEXT_HEADER_H + HEADER_GAP;
+        let y_of = |v: f64| top + ((900_000.0 - v) / 800_000.0 * (PLOT_H - 1) as f64).round() as i32;
+        let part_ys = [col.max as f64, col.quartile_3, col.median, col.quartile_1, col.min as f64].map(y_of);
+        let in_plot = y_of(col.mean);
+        let (_, in_row) = row_ys(&col, &part_ys, in_plot, top);
+        let edge = darker(STAGE_COLORS[1]);
+        for (x, y) in [(MARGIN + BOX_W / 2, in_plot), (MEAN_KEY_X, in_row)] {
+            assert_eq!(px(x, y), WHITE, "middle at {x}, {y}");
+            for side in [-1, 1] {
+                let at = x + side * (DIAMOND_R as i32 - 2);
+                assert!((-1..=1).any(|d| px(at, y + d) == edge), "corner at {at}, {y}");
+            }
+        }
     }
 
     #[test]
@@ -349,10 +510,14 @@ mod tests {
 
     /// Ink of `text` drawn alone, as offsets from its own top-left corner.
     fn shape_alone(text: &str, font: (&str, u32, FontStyle)) -> Vec<(i32, i32)> {
+        shape_alone_on(&WHITE, text, font)
+    }
+
+    fn shape_alone_on(back: &RGBColor, text: &str, font: (&str, u32, FontStyle)) -> Vec<(i32, i32)> {
         let mut rgb = vec![0u8; 400 * 100 * 3];
         {
             let root = BitMapBackend::with_buffer(&mut rgb, (400, 100)).into_drawing_area();
-            root.fill(&WHITE).unwrap();
+            root.fill(back).unwrap();
             draw_text(&root, text, font, HPos::Left, (20, 50)).unwrap();
         }
         ink(&rgb, 400, (0, 400), (0, 100))
@@ -394,22 +559,13 @@ mod tests {
                     ("最小", col.min as f64),
                 ];
                 let range = (col.max - col.min).max(1) as f64;
-                let true_ys: Vec<f32> = values
-                    .iter()
-                    .map(|(_, v)| match col.max == col.min {
-                        true => top as f32 + PLOT_H as f32 / 2.0,
-                        false => top as f32 + ((col.max as f64 - v) / range) as f32 * PLOT_H as f32,
-                    })
-                    .collect();
-                let bottom = (top + PLOT_H) as f32;
-                let mut rows: Vec<(&str, f64, i32)> = values
-                    .iter()
-                    .zip(spread_labels(&true_ys, ROW_GAP, top as f32, bottom))
-                    .map(|((name, v), y)| (*name, *v, y.round() as i32))
-                    .collect();
-                rows.push(("平均", col.mean, top + PLOT_H + MEAN_GAP));
+                let y_of = |v: f64| match col.max == col.min {
+                    true => top + PLOT_H / 2,
+                    false => top + ((col.max as f64 - v) / range * (PLOT_H - 1) as f64).round() as i32,
+                };
+                let (ys, mean_y) = row_ys(&col, &values.map(|(_, v)| y_of(v)), y_of(col.mean), top);
                 let half = ROW_GAP as i32 / 2;
-                for (name, value, y) in rows {
+                for ((name, value), y) in values.into_iter().zip(ys) {
                     let ys = (y - half, y + half);
                     let name_font = (fonts::TEXT, NAME_PX, FontStyle::Normal);
                     let name_ink = ink(&rgb, w, (NAME_X - 5, NAME_X + 80), ys);
@@ -419,6 +575,16 @@ mod tests {
                     let want = shape_alone(&format_thousands(value), value_font);
                     assert!(value_ink == want, "{name}: value {value} at {y}");
                 }
+                let back = blend_on_white(STAGE_COLORS[1], MEAN_BOX_OPACITY);
+                let mean = format_thousands(col.mean);
+                let split = CARD_W as i32 - MARGIN - MEAN_VALUE_W - 3;
+                let ys = (mean_y - half, mean_y + half);
+                let name_font = (fonts::TEXT, NAME_PX, FontStyle::Bold);
+                let name_ink = ink(&rgb, w, (MEAN_NAME_X - 3, split), ys);
+                assert!(name_ink == shape_alone_on(&back, "平均", name_font), "average's name");
+                let value_font = (fonts::NUMBER, mean_value_px(&mean).unwrap(), FontStyle::Bold);
+                let value_ink = ink(&rgb, w, (split, w), ys);
+                assert!(value_ink == shape_alone_on(&back, &mean, value_font), "average {mean}");
             }
         }
     }
@@ -455,6 +621,57 @@ mod tests {
         assert!(near(MARGIN + BOX_W / 2 + 12, y_of(col.max as f64), WHISKER_COLOR), "cap");
     }
 
+    /// The colour of a bar of stage 2 at `opacity` over `back`.
+    fn over(back: RGBColor, opacity: f64) -> RGBColor {
+        let bar = STAGE_COLORS[1];
+        let mix = |b: u8, c: u8| (b as f64 * (1.0 - opacity) + c as f64 * opacity).round() as u8;
+        RGBColor(mix(back.0, bar.0), mix(back.1, bar.1), mix(back.2, bar.2))
+    }
+
+    /// Equal but for the one level by which plotters' blending may round differently.
+    fn alike(px: &[u8], want: RGBColor) -> bool {
+        px.iter().zip([want.0, want.1, want.2]).all(|(a, b)| a.abs_diff(b) <= 1)
+    }
+
+    #[test]
+    fn leaders_are_unbroken_and_behind_the_histogram() {
+        // The heights of Q3, the median and Q1 differ from set to set, so some fall
+        // on a bar and some in the gap between two.
+        let shades = [LEADER_COLOR, over(LEADER_COLOR, 0.25), over(LEADER_COLOR, 0.5)];
+        for shift in 0..40u32 {
+            let middle = (0..300).map(|i| 300_000 + shift * 3_000 + (i * 7_919) % 250_007);
+            let scores: Vec<u32> = [100_000, 900_000].into_iter().chain(middle).collect();
+            let col = column(&scores);
+            let (w, _, rgba) = render_column_card_rgba(&col, &scores, None).unwrap();
+            let top = MARGIN + TEXT_HEADER_H + HEADER_GAP;
+            for v in [col.quartile_3, col.median, col.quartile_1] {
+                let down = (col.max as f64 - v) / (col.max - col.min) as f64;
+                let y = top + (down * (PLOT_H - 1) as f64).round() as i32;
+                for x in MARGIN + BOX_W + 14..NAME_X - 50 {
+                    let seen = (-2..=2).any(|d| {
+                        let at = (((y + d) * w as i32 + x) * 4) as usize;
+                        shades.iter().any(|s| alike(&rgba[at..at + 3], *s))
+                    });
+                    assert!(seen, "shift {shift}: the leader at {v} is broken at x {x}");
+                }
+            }
+            // Inside a bar no pixel has the leaders' own colour: the bar is over them.
+            let bars = (scores.len() as f64).sqrt().round() as usize;
+            let counts = bin_counts(&scores, col.min as f64, col.max as f64, bars);
+            let longest = *counts.iter().max().unwrap() as i32;
+            let edge = |i: usize| top + PLOT_H - (i as f64 * PLOT_H as f64 / bars as f64).round() as i32;
+            for (i, count) in counts.into_iter().enumerate() {
+                for y in edge(i + 1) + 1..edge(i) - 1 {
+                    for x in BARS_X..BARS_X + BARS_W * count as i32 / longest {
+                        let at = ((y * w as i32 + x) * 4) as usize;
+                        let bare = alike(&rgba[at..at + 3], LEADER_COLOR);
+                        assert!(!bare, "shift {shift}: a leader is in front of bar {i} at {x}, {y}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn scores_are_counted_into_equal_bins() {
         // Both ends count, the upper one into the last bin.
@@ -475,11 +692,11 @@ mod tests {
         for (i, (_, count)) in groups.into_iter().enumerate() {
             let y = top + PLOT_H - (PLOT_H * (2 * i as i32 + 1)) / 10 + 20;
             let dark = i == 2 || i == 3;
-            let want = blend_on_white(STAGE_COLORS[1], if dark { 0.5 } else { 0.25 });
+            let want = over(WHITE, if dark { 0.5 } else { 0.25 });
             let length = (BARS_X..NAME_X)
                 .take_while(|x| {
                     let at = ((y * w as i32 + x) * 4) as usize;
-                    rgba[at..at + 3] == [want.0, want.1, want.2]
+                    alike(&rgba[at..at + 3], want)
                 })
                 .count() as i32;
             assert!((length - BARS_W * count as i32 / 10).abs() <= 1, "bar {i}: {length} px");
