@@ -90,20 +90,14 @@ pub fn render_column_card_rgba(
 
         let (parts, mean_at) = draw_column_box(&root, col, plot_top)?;
         let (text_ys, mean_y) = row_ys(col, &parts.each_ref().map(|p| p.y), mean_at.1, plot_top);
+        let bars = histogram_bars(col, scores, plot_top);
         for (part, text_y) in parts.iter().zip(text_ys) {
-            // Runs behind the histogram's bars, which are drawn after it.
-            root.draw(&PathElement::new(
-                vec![
-                    (part.right + 8, part.y),
-                    (NAME_X - 48, part.y),
-                    (NAME_X - 20, text_y),
-                    (NAME_X - 10, text_y),
-                ],
-                LEADER_COLOR.stroke_width(2),
-            ))?;
+            draw_leader(&root, part, bars_end(&bars, part.y), text_y)?;
             draw_row(&root, part.name, part.value, text_y)?;
         }
-        draw_histogram(&root, col, scores, plot_top)?;
+        for bar in &bars {
+            root.draw(&Rectangle::new([(BARS_X, bar.top), (bar.right, bar.bottom)], bar.color.filled()))?;
+        }
         draw_diamond(&root, stage_index(col), mean_at)?;
         draw_mean_row(&root, col, mean_y)?;
         root.present().context("Failed to render share card")?;
@@ -142,14 +136,17 @@ fn score_range(col: &ColumnStats) -> (f64, f64) {
     (min - pad, max + pad)
 }
 
-/// Draws how many runs scored how much, as bars growing to the right on the same
-/// vertical scale as the box. The middle half of the runs, the box's, is darker.
-fn draw_histogram(
-    root: &DrawingArea<BitMapBackend, Shift>,
-    col: &ColumnStats,
-    scores: &[u32],
+/// One bar of the histogram, in card pixels.
+struct Bar {
     top: i32,
-) -> Result<()> {
+    bottom: i32,
+    right: i32,
+    color: RGBColor,
+}
+
+/// How many runs scored how much, as bars growing to the right on the same
+/// vertical scale as the box. The middle half of the runs, the box's, is darker.
+fn histogram_bars(col: &ColumnStats, scores: &[u32], top: i32) -> Vec<Bar> {
     let (low, high) = score_range(col);
     let bars = match col.max > col.min {
         true => ((scores.len() as f64).sqrt().round() as usize).clamp(5, MAX_BARS),
@@ -159,15 +156,45 @@ fn draw_histogram(
     let longest = counts.iter().copied().max().unwrap_or(0).max(1);
     let color = STAGE_COLORS[stage_index(col)];
     let edge = |i: usize| top + PLOT_H - (i as f64 * PLOT_H as f64 / bars as f64).round() as i32;
-    for (i, count) in counts.into_iter().enumerate().filter(|(_, count)| *count > 0) {
+    let bar = |(i, count): (usize, usize)| {
         let length = (BARS_W as f64 * count as f64 / longest as f64).round().max(2.0) as i32;
         let middle = low + (i as f64 + 0.5) * (high - low) / bars as f64;
         let in_box = (col.quartile_1..=col.quartile_3).contains(&middle);
-        root.draw(&Rectangle::new(
-            [(BARS_X, edge(i + 1) + 1), (BARS_X + length, edge(i) - 1)],
-            // Solid, so the leaders behind do not show through.
-            blend_on_white(color, if in_box { 0.5 } else { 0.25 }).filled(),
-        ))?;
+        Bar {
+            top: edge(i + 1) + 1,
+            bottom: edge(i) - 1,
+            right: BARS_X + length,
+            color: blend_on_white(color, if in_box { 0.5 } else { 0.25 }),
+        }
+    };
+    counts.into_iter().enumerate().filter(|(_, count)| *count > 0).map(bar).collect()
+}
+
+/// Right end of the longest bar a leader at `y` touches, if any. One in the gap
+/// between two bars touches both.
+fn bars_end(bars: &[Bar], y: i32) -> Option<i32> {
+    bars.iter().filter(|b| (b.top - 2..=b.bottom + 2).contains(&y)).map(|b| b.right).max()
+}
+
+/// The line from a part of the box to its row of text. It leaves out the
+/// histogram, up to `bars_end`: drawn behind the bars, it would show in the gaps
+/// between them and seem to lie sometimes behind them, sometimes in front.
+fn draw_leader(
+    root: &DrawingArea<BitMapBackend, Shift>,
+    part: &Part,
+    bars_end: Option<i32>,
+    text_y: i32,
+) -> Result<()> {
+    let start = (part.right + 8, part.y);
+    let to_text = [(NAME_X - 48, part.y), (NAME_X - 20, text_y), (NAME_X - 10, text_y)];
+    let mut lines = vec![vec![start]];
+    if let Some(end) = bars_end {
+        lines[0].push((BARS_X - 1, part.y));
+        lines.push(vec![(end + 1, part.y)]);
+    }
+    lines[bars_end.is_some() as usize].extend(to_text);
+    for line in lines {
+        root.draw(&PathElement::new(line, LEADER_COLOR.stroke_width(2)))?;
     }
     Ok(())
 }
@@ -618,6 +645,30 @@ mod tests {
             assert!(near(off_centre, y_of(v), green), "box edge at {v}");
         }
         assert!(near(MARGIN + BOX_W / 2 + 12, y_of(col.max as f64), WHISKER_COLOR), "cap");
+    }
+
+    #[test]
+    fn no_leader_enters_the_histogram() {
+        // The heights of Q3, the median and Q1 differ from set to set, so some fall
+        // on a bar and some in the gap between two.
+        for shift in 0..40u32 {
+            let middle = (0..300).map(|i| 300_000 + shift * 3_000 + (i * 7_919) % 250_007);
+            let scores: Vec<u32> = [100_000, 900_000].into_iter().chain(middle).collect();
+            let col = column(&scores);
+            let (w, _, rgba) = render_column_card_rgba(&col, &scores, None).unwrap();
+            let is_leader = |x: i32, y: i32| {
+                let i = ((y * w as i32 + x) * 4) as usize;
+                rgba[i..i + 3] == [LEADER_COLOR.0, LEADER_COLOR.1, LEADER_COLOR.2]
+            };
+            let top = MARGIN + TEXT_HEADER_H + HEADER_GAP;
+            for bar in histogram_bars(&col, &scores, top) {
+                // The gaps above and below the bar included.
+                for y in bar.top - 1..=bar.bottom + 1 {
+                    let inside = (BARS_X..=bar.right).find(|x| is_leader(*x, y));
+                    assert_eq!(inside, None, "shift {shift}: leader in the bar at y {y}");
+                }
+            }
+        }
     }
 
     #[test]
