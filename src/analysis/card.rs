@@ -563,8 +563,7 @@ mod tests {
                     false => top + ((col.max as f64 - v) / range * (PLOT_H - 1) as f64).round() as i32,
                 };
                 let (ys, mean_y) = row_ys(&col, &values.map(|(_, v)| y_of(v)), y_of(col.mean), top);
-                // The rows may be a pixel off where the chart rounds differently.
-                let half = ROW_GAP as i32 / 2 - 1;
+                let half = ROW_GAP as i32 / 2;
                 for ((name, value), y) in values.into_iter().zip(ys) {
                     let ys = (y - half, y + half);
                     let name_font = (fonts::TEXT, NAME_PX, FontStyle::Normal);
