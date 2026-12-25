@@ -628,13 +628,13 @@ mod tests {
         RGBColor(mix(back.0, bar.0), mix(back.1, bar.1), mix(back.2, bar.2))
     }
 
-    /// Equal but for rounding.
+    /// Equal but for the one level by which plotters' blending may round differently.
     fn alike(px: &[u8], want: RGBColor) -> bool {
-        px.iter().zip([want.0, want.1, want.2]).all(|(a, b)| a.abs_diff(b) <= 2)
+        px.iter().zip([want.0, want.1, want.2]).all(|(a, b)| a.abs_diff(b) <= 1)
     }
 
     #[test]
-    fn leaders_are_unbroken_through_the_histogram() {
+    fn leaders_are_unbroken_and_behind_the_histogram() {
         // The heights of Q3, the median and Q1 differ from set to set, so some fall
         // on a bar and some in the gap between two.
         let shades = [LEADER_COLOR, over(LEADER_COLOR, 0.25), over(LEADER_COLOR, 0.5)];
@@ -653,6 +653,20 @@ mod tests {
                         shades.iter().any(|s| alike(&rgba[at..at + 3], *s))
                     });
                     assert!(seen, "shift {shift}: the leader at {v} is broken at x {x}");
+                }
+            }
+            // Inside a bar no pixel has the leaders' own colour: the bar is over them.
+            let bars = (scores.len() as f64).sqrt().round() as usize;
+            let counts = bin_counts(&scores, col.min as f64, col.max as f64, bars);
+            let longest = *counts.iter().max().unwrap() as i32;
+            let edge = |i: usize| top + PLOT_H - (i as f64 * PLOT_H as f64 / bars as f64).round() as i32;
+            for (i, count) in counts.into_iter().enumerate() {
+                for y in edge(i + 1) + 1..edge(i) - 1 {
+                    for x in BARS_X..BARS_X + BARS_W * count as i32 / longest {
+                        let at = ((y * w as i32 + x) * 4) as usize;
+                        let bare = alike(&rgba[at..at + 3], LEADER_COLOR);
+                        assert!(!bare, "shift {shift}: a leader is in front of bar {i} at {x}, {y}");
+                    }
                 }
             }
         }
