@@ -12,6 +12,20 @@ Format (per docs/EXECPLAN_CHANGELOG_AND_JP_NOTES.md):
 
 # 更新履歴 / Changelog
 
+## v0.13.3 — 2026-12-26
+
+成績カードで平均が目立つようになり、Discord に複数枚貼っても平均が隠れなくなりました
+
+- 成績カードの「平均」を、色付きの枠と大きな文字で表示するようにしました。ほかの値と一緒に、スコアの高い順に並びます
+- 箱ひげ図の中に、平均の位置を示すひし形（◇）を追加しました。「平均」の文字の前にも同じ印が付きます
+- 成績カードを正方形にしました。Discord に複数の画像をまとめて貼ったときに、下の端にあった平均が切れて見えなくなる問題を改善しました
+- Q3・中央・Q1 の線が、分布の棒に隠れて途切れて見えることがある問題を修正しました
+
+### English
+- Share card: the average is a larger row in a box of the stage's colour, in score order among the other values, instead of the last row under a rule. A white diamond marks it in the box plot and before its name (#46).
+- The card with a portrait is 640x640 instead of 640x752, so the nearly square tiles Discord uses for several images no longer cut the average off.
+- The histogram's bars are see-through in the same colours, so the lines from the box to Q3, the median and Q1 are unbroken.
+
 ## v0.13.2 — 2026-12-25
 
 Windows 10 で、実行中に画面の撮影が止まり、アプリが動かなくなる問題を修正しました
