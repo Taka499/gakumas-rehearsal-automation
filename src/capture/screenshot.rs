@@ -11,12 +11,12 @@ use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use image::{ImageBuffer, Rgba};
 use std::path::PathBuf;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::Interface;
-use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -33,9 +33,10 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
-use super::freshness::{freshness, Freshness};
+use super::freshness::{freshness, take_fresh, Freshness};
 use super::hdr::{sdr_white_on_hdr_display, HdrToSdr};
 use super::window::{find_gakumas_window, get_client_area_info};
+use super::worker::{drop_within, Worker, WorkerStuck};
 
 /// A rectangle to extract from the captured frame, in full-window coordinates
 /// (i.e. including the client-area offset from the window's top-left).
@@ -71,7 +72,7 @@ pub fn capture_gakumas() -> Result<PathBuf> {
         client_width, client_height, client_offset.x, client_offset.y
     ));
 
-    let img = capture_and_crop(hwnd, &|| client_area(hwnd), true)?;
+    let img = capture_and_crop(hwnd, client_area, true)?;
 
     // Save to file
     crate::log("Saving image...");
@@ -93,6 +94,31 @@ pub fn capture_gakumas() -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Runs [`capture_gakumas`] on a thread of its own and logs the outcome, so the
+/// hotkey never makes the window wait for a capture (#41). Pressed again while
+/// one is running, it does nothing.
+pub fn capture_gakumas_in_background() {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    /// Clears the flag however the thread ends.
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::SeqCst);
+        }
+    }
+    if BUSY.swap(true, Ordering::SeqCst) {
+        crate::log("Screenshot ignored: the previous one is still running");
+        return;
+    }
+    std::thread::spawn(|| {
+        let _done = Done;
+        match capture_gakumas() {
+            Ok(path) => crate::log(&format!("Screenshot saved: {}", crate::paths::relative_display(&path))),
+            Err(e) => crate::log(&format!("Screenshot failed: {e:#}")),
+        }
+    });
+}
+
 /// Captures a screenshot of the specified game window and returns it as an ImageBuffer.
 ///
 /// This is similar to `capture_gakumas` but:
@@ -100,7 +126,7 @@ pub fn capture_gakumas() -> Result<PathBuf> {
 /// - Returns the image data instead of saving to file
 /// - Does not log
 pub fn capture_gakumas_to_buffer(hwnd: HWND) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
-    capture_and_crop(hwnd, &|| client_area(hwnd), false)
+    capture_and_crop(hwnd, client_area, false)
 }
 
 /// The whole client area (without title bar and borders).
@@ -129,16 +155,27 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a capture waits for a frame delivered at or after its request
 /// before giving up on the session and opening a new one (D4). The game
 /// delivers ~60 frames per second even on static screens, so a request
-/// normally gets one within ~16 ms; 60,000 probe requests never waited 100 ms
-/// (`docs/EXECPLAN_SINGLE_CAPTURE_SESSION.md` M1).
-const FRESH_LIMIT: Duration = Duration::from_millis(200);
+/// normally gets one within ~16 ms. It stutters now and then: gaps of up to
+/// 470 ms were measured on 2026-12-25, each followed by a frame of the same
+/// session. The limit is well above that, because closing a session is a
+/// suspected hang on Windows 10 (#41); until then it was 200 ms.
+const FRESH_LIMIT: Duration = Duration::from_secs(1);
 
 /// How long a capture keeps reopening the session while its frames have another
 /// size than the session (each try takes about 0.1 s).
 const RESIZE_LIMIT: Duration = Duration::from_secs(2);
 
-/// Frame-pool buffers: one held as "newest" by the frame-arrived handler, one free
-/// for Windows to fill.
+/// How long a caller waits for a capture before the capture thread is given up
+/// as stuck (#41). Longer than any capture that still ends by itself: up to
+/// [`RESIZE_LIMIT`] plus [`FRAME_TIMEOUT`], and some session openings.
+const CAPTURE_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long closing a session may take before it is left to finish on its own.
+/// Closing has been reported to hang on Windows 10
+/// (robmikh/Win32CaptureSample#65).
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
+
+/// Frame-pool buffers: one being read, one free for Windows to fill.
 const POOL_BUFFERS: i32 = 2;
 
 /// Captures and timing since the previous [`take_capture_stats`] call.
@@ -213,21 +250,42 @@ impl std::fmt::Display for WindowSizeChanging {
 
 impl std::error::Error for WindowSizeChanging {}
 
-/// The newest frame the session delivered, with its timestamp (100 ns units on
-/// the `QueryPerformanceCounter` clock) and content size. Written by the
-/// frame-arrived handler on a Windows thread-pool thread, read by captures.
-struct NewestFrame {
-    frame: Direct3D11CaptureFrame,
-    time: i64,
-    size: SizeInt32,
+/// A capture did not return within [`CAPTURE_LIMIT`]: a Windows call is blocked
+/// (#41). The next capture starts on a new thread with new capture objects.
+#[derive(Debug)]
+pub struct CaptureStuck {
+    /// What the capture thread was doing.
+    pub stage: &'static str,
 }
 
-type NewestSlot = Arc<Mutex<Option<NewestFrame>>>;
+impl std::fmt::Display for CaptureStuck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "capture did not return within {} s (while {})", CAPTURE_LIMIT.as_secs(), self.stage)
+    }
+}
+
+impl std::error::Error for CaptureStuck {}
+
+/// What the capture thread is doing, for [`CaptureStuck`].
+static STAGE: Mutex<&'static str> = Mutex::new("starting");
+
+fn set_stage(stage: &'static str) {
+    *STAGE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = stage;
+}
+
+/// A frame taken from the pool. Dropping it returns its buffer.
+struct Frame(Direct3D11CaptureFrame);
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        let _ = self.0.Close();
+    }
+}
 
 /// Everything a capture of one window needs, created once and kept while a
 /// series holds the session ([`hold_capture_session`]): the D3D11 device and
 /// immediate context, the capture item for the window, and
-/// one frame pool + session that keeps delivering frames into `newest`.
+/// one frame pool + session that keeps delivering frames.
 /// Creating the device alone cost ~130 ms (docs/EXECPLAN_CUSTOM_OCR_MODEL.md M8),
 /// and a new session per capture slowed down steadily, so none of these is
 /// recreated per capture.
@@ -239,8 +297,9 @@ struct CaptureResources {
     _item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
-    arrived_token: windows::Foundation::EventRegistrationToken,
-    newest: NewestSlot,
+    /// When the newest frame taken from the pool was delivered (100 ns units on
+    /// the `QueryPerformanceCounter` clock); `None` before the first.
+    last_frame: Cell<Option<i64>>,
     /// The pool's frame size (the window's size when the session opened). A
     /// frame of another content size means the window was resized
     /// (`GraphicsCaptureItem::Size` keeps reporting the size at creation); the
@@ -255,37 +314,41 @@ struct CaptureResources {
 
 impl Drop for CaptureResources {
     fn drop(&mut self) {
-        let _ = self.pool.RemoveFrameArrived(self.arrived_token);
         let _ = self.session.Close();
         let _ = self.pool.Close();
-        if let Some(n) = self.newest.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            let _ = n.frame.Close();
-        }
     }
 }
 
-// SAFETY: `CaptureResources` is only ever reached through the `RESOURCES`
-// mutex, so no two threads use it at once. The D3D11 device is created without
-// D3D11_CREATE_DEVICE_SINGLETHREADED, so it is free-threaded; the immediate
-// context is not thread-safe but is only used while the mutex is held (the
-// frame-arrived handler never touches it). `GraphicsCaptureItem` is documented
-// as agile; the frame pool is created with `CreateFreeThreaded`, whose events
-// and methods may be used from any thread; the session and the frames are WinRT
-// objects created in the multithreaded apartment. The `IDirect3DDevice` wrapper
-// from `CreateDirect3D11DeviceFromDXGIDevice` is not documented as agile, but
-// every thread that captures is in the process's multithreaded apartment:
-// `main` calls `RoInitialize(RO_INIT_MULTITHREADED)` before the GUI or tray
-// starts, and the automation and hotkey threads initialize no apartment, so
-// they are in the implicit MTA. Moving these objects between MTA threads is
-// allowed. If a capture is ever made from an STA thread, revisit this.
+// SAFETY: a `CaptureResources` is created and used on the capture thread alone
+// (`CAPTURE`) and leaves it once, by value, to be closed on another thread
+// (`release`), so no two threads ever use it at once. The D3D11 device is
+// created without D3D11_CREATE_DEVICE_SINGLETHREADED, so it is free-threaded.
+// `GraphicsCaptureItem` is documented as agile; the frame pool is created with
+// `CreateFreeThreaded`, so its methods may be used from any thread; the session
+// is a WinRT object created in the multithreaded apartment. Both threads are in
+// that apartment: `main` calls `RoInitialize(RO_INIT_MULTITHREADED)` before the
+// GUI or tray starts, and neither thread initializes one of its own, so they are
+// in the implicit MTA. Moving these objects between MTA threads is allowed.
 // windows-rs marks the context `!Send` conservatively.
 unsafe impl Send for CaptureResources {}
 
-/// The cached capture objects. The mutex also serializes captures, which the
-/// shared immediate context requires (captures can come from the automation
-/// thread, the screenshot hotkey and the calibration tools). A capture holds it
-/// for at most about one frame timeout (5 s) when the window produces no frames.
-static RESOURCES: Mutex<Option<CaptureResources>> = Mutex::new(None);
+/// The capture thread, with the cached capture objects as its state. Everything
+/// that touches the D3D11 device or the session runs there, one capture at a
+/// time. In v0.13.0 and v0.13.1 a `FrameArrived` handler took the frames on a Windows
+/// thread while the capturing thread copied one, and on Windows 10 captures then
+/// blocked forever (#41). Callers (the automation thread, the screenshot hotkey,
+/// the calibration tools) take turns, each waiting at most [`CAPTURE_LIMIT`] for its turn and again for its capture.
+static CAPTURE: Worker<Option<CaptureResources>> = Worker::new();
+
+/// Closes the cached capture objects, waiting at most [`CLOSE_LIMIT`].
+fn release(slot: &mut Option<CaptureResources>) {
+    if let Some(resources) = slot.take() {
+        set_stage("closing the capture session");
+        if !drop_within(resources, CLOSE_LIMIT) {
+            crate::log("Closing the capture session did not finish within 1 s; continuing without it");
+        }
+    }
+}
 
 /// How many [`CaptureSessionHold`]s exist. While it is zero, each capture
 /// releases the session when it finishes, so nothing streams frames between
@@ -316,14 +379,15 @@ pub fn hold_capture_session() -> CaptureSessionHold {
 
 impl Drop for CaptureSessionHold {
     /// The last hold closes the session (and with it the capture border Windows
-    /// may draw, and the frame copies into the pool). The count drops under the
-    /// `RESOURCES` lock, so a hold taken meanwhile by another thread either
-    /// keeps the count above zero or opens its session after this release —
-    /// never has its session closed by this one.
+    /// may draw, and the frame copies into the pool). The capture thread does it,
+    /// and only if no other hold was taken meanwhile; this does not wait for it.
     fn drop(&mut self) {
-        let mut slot = RESOURCES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if HOLDERS.fetch_sub(1, Ordering::SeqCst) == 1 {
-            *slot = None;
+            CAPTURE.post(|slot| {
+                if HOLDERS.load(Ordering::SeqCst) == 0 {
+                    release(slot);
+                }
+            });
         }
     }
 }
@@ -344,41 +408,65 @@ impl Drop for CaptureSessionHold {
 /// session that stopped delivering new frames); a failed request always leaves
 /// the cache empty, so the next request rebuilds.
 ///
+/// All of it happens on the capture thread (`CAPTURE`); a capture that does not
+/// come back within [`CAPTURE_LIMIT`] is a [`CaptureStuck`] error.
+///
 /// `verbose` gates all logging: brightness detection polls this several times a
 /// second via `capture_region`, so only the interactive screenshot hotkey logs.
 pub(crate) fn capture_and_crop(
+    hwnd: HWND,
+    crop: impl Fn(HWND) -> Result<CropBox> + Send + 'static,
+    verbose: bool,
+) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
+    // A window handle is a process-wide number; only the pointer type is `!Send`.
+    let raw = hwnd.0 as usize;
+    CAPTURE
+        .run(CAPTURE_LIMIT, move |slot| {
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            capture_on_thread(slot, hwnd, &|| crop(hwnd), verbose)
+        })
+        .unwrap_or_else(|WorkerStuck| {
+            let stage = *STAGE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let stuck = CaptureStuck { stage };
+            crate::log(&format!("Capture given up: {stuck}"));
+            Err(anyhow::Error::new(stuck))
+        })
+}
+
+/// [`capture_and_crop`] on the capture thread.
+fn capture_on_thread(
+    slot: &mut Option<CaptureResources>,
     hwnd: HWND,
     crop: &dyn Fn() -> Result<CropBox>,
     verbose: bool,
 ) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
     let started = Instant::now();
     let mut phases = PhaseTimes::default();
-    let mut slot = RESOURCES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut result = capture_with(&mut slot, hwnd, crop, verbose, &mut phases);
+    let mut result = capture_with(slot, hwnd, crop, verbose, &mut phases);
     if let Err(first) = &result {
-        *slot = None;
-        let final_failure = first.is::<FrameTimeout>() || first.is::<WindowSizeChanging>();
-        if !final_failure {
+        let retry = !(first.is::<FrameTimeout>() || first.is::<WindowSizeChanging>());
+        // Logged before the release, so that a release that hangs leaves a trace.
+        if retry {
             crate::log(&format!("Capture failed ({first:#}); retrying with fresh capture objects"));
-            result = capture_with(&mut slot, hwnd, crop, verbose, &mut phases);
+        }
+        release(slot);
+        if retry {
+            result = capture_with(slot, hwnd, crop, verbose, &mut phases);
             if result.is_err() {
-                *slot = None;
+                release(slot);
             }
         }
     }
     if HOLDERS.load(Ordering::SeqCst) == 0 && slot.is_some() {
         let close = Instant::now();
-        *slot = None;
+        release(slot);
         phases.add(4, close);
     }
-    drop(slot);
-    {
-        let mut stats = STATS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        stats.count += 1;
-        stats.total_micros += started.elapsed().as_micros() as u64;
-        for (total, value) in stats.phase_micros.iter_mut().zip(phases.0) {
-            *total += value;
-        }
+    let mut stats = STATS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    stats.count += 1;
+    stats.total_micros += started.elapsed().as_micros() as u64;
+    for (total, value) in stats.phase_micros.iter_mut().zip(phases.0) {
+        *total += value;
     }
     result
 }
@@ -400,27 +488,26 @@ fn capture_with(
     let mut mismatch: Option<(Instant, SizeInt32)> = None;
     loop {
         if slot.as_ref().map_or(true, |r| r.hwnd != hwnd.0 as isize) {
-            *slot = None;
+            release(slot);
+            set_stage("opening the capture session");
             *slot = Some(open_session(hwnd, mismatch.map(|(_, size)| size), verbose, phases)?);
         }
         let res = slot.as_ref().expect("capture resources were just created");
         let wait = Instant::now();
+        set_stage("waiting for a frame");
         let waited = wait_for_fresh_frame(res, request);
         phases.add(2, wait);
-        waited?;
-        // Check the size and copy under one lock, so the frame copied is the
-        // frame checked (the handler may replace the newest frame at any time,
-        // only ever with a later one).
+        let frame = waited?;
+        set_stage("copying the frame");
         let copy = Instant::now();
-        let copied = {
-            let newest = res.newest.lock().unwrap_or_else(|p| p.into_inner());
-            let n = newest.as_ref().ok_or_else(|| anyhow!("frame vanished before copy"))?;
-            if n.size == res.pool_size {
-                Ok(crop().and_then(|c| copy_and_crop(res, &n.frame, &c, verbose)))
-            } else {
-                Err(WindowSizeChanging { session: res.pool_size, frame: n.size })
-            }
+        let size = frame.0.ContentSize()?;
+        let copied = if size == res.pool_size {
+            Ok(crop().and_then(|c| copy_and_crop(res, &frame.0, &c, verbose)))
+        } else {
+            Err(WindowSizeChanging { session: res.pool_size, frame: size })
         };
+        // Back to the pool before anything closes it.
+        drop(frame);
         phases.add(3, copy);
         match copied {
             Ok(img) => return img,
@@ -443,20 +530,26 @@ fn capture_with(
                     return Err(anyhow::Error::new(changing));
                 }
                 mismatch = Some((since, changing.frame));
-                *slot = None;
+                release(slot);
             }
         }
     }
 }
 
-/// Waits until the newest delivered frame was delivered at or after `request`
-/// (100 ns QPC units).
-fn wait_for_fresh_frame(res: &CaptureResources, request: i64) -> Result<()> {
+/// Takes frames from the pool until one was delivered at or after `request`
+/// (100 ns QPC units), and returns that one. Older ones, left from before the
+/// request, go straight back, which lets Windows fill their buffers again.
+fn wait_for_fresh_frame(res: &CaptureResources, request: i64) -> Result<Frame> {
     let waiting = Instant::now();
     loop {
-        let time = res.newest.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|n| n.time);
-        match freshness(request, time, waiting.elapsed(), FRESH_LIMIT, FRAME_TIMEOUT) {
-            Freshness::Use => return Ok(()),
+        let (fresh, newest) = take_fresh(request, || next_frame(&res.pool))?;
+        if newest.is_some() {
+            res.last_frame.set(newest);
+        }
+        if let Some(frame) = fresh {
+            return Ok(frame);
+        }
+        match freshness(request, res.last_frame.get(), waiting.elapsed(), FRESH_LIMIT, FRAME_TIMEOUT) {
             Freshness::Stale => {
                 return Err(anyhow!(
                     "no frame newer than the request within {} ms",
@@ -464,13 +557,27 @@ fn wait_for_fresh_frame(res: &CaptureResources, request: i64) -> Result<()> {
                 ))
             }
             Freshness::TimedOut => return Err(anyhow::Error::new(FrameTimeout)),
-            Freshness::Wait => std::thread::sleep(Duration::from_millis(1)),
+            // `Use` cannot happen: a fresh frame was returned above.
+            Freshness::Wait | Freshness::Use => std::thread::sleep(Duration::from_millis(1)),
         }
     }
 }
 
+/// The pool's next frame with its delivery time, or `None` when it is empty.
+fn next_frame(pool: &Direct3D11CaptureFramePool) -> Result<Option<(i64, Frame)>> {
+    match pool.TryGetNextFrame() {
+        Ok(frame) => {
+            let frame = Frame(frame);
+            Ok(Some((frame.0.SystemRelativeTime()?.Duration, frame)))
+        }
+        // An empty pool is an "error" that carries a success code.
+        Err(e) if e.code().is_ok() => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Creates the device, capture item, frame pool and a started, borderless
-/// capture session whose handler keeps the newest frame in `newest`.
+/// capture session.
 ///
 /// The session takes frames of `size`, or of the size Windows reports for the
 /// window when that is `None`.
@@ -522,46 +629,22 @@ fn open_session(
             return Err(e.into());
         }
     };
-    let newest: NewestSlot = Arc::new(Mutex::new(None));
-    let handler_slot = newest.clone();
-    let configured = (|| -> Result<windows::Foundation::EventRegistrationToken> {
+    let configured = (|| -> Result<()> {
         // Disable cursor capture to exclude cursor from screenshots.
         session.SetIsCursorCaptureEnabled(false)?;
         // An open session draws a capture border around the game window unless
-        // told not to; this app may turn it off (measured in M1).
+        // told not to; this app may turn it off (measured in M1). Windows 10
+        // cannot.
         if let Err(e) = session.SetIsBorderRequired(false) {
             crate::log(&format!("Capture border could not be turned off: {e}"));
         }
-        let token = pool.FrameArrived(&TypedEventHandler::new(
-            move |p: &Option<Direct3D11CaptureFramePool>, _| {
-                if let Some(p) = p {
-                    // Keep only the newest frame; closing the previous one
-                    // returns its buffer to the pool.
-                    while let Ok(frame) = p.TryGetNextFrame() {
-                        let time = frame.SystemRelativeTime()?.Duration;
-                        let size = frame.ContentSize()?;
-                        let old = handler_slot
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .replace(NewestFrame { frame, time, size });
-                        if let Some(old) = old {
-                            let _ = old.frame.Close();
-                        }
-                    }
-                }
-                Ok(())
-            },
-        ))?;
-        Ok(token)
+        Ok(())
     })();
-    let arrived_token = match configured {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = session.Close();
-            let _ = pool.Close();
-            return Err(e);
-        }
-    };
+    if let Err(e) = configured {
+        let _ = session.Close();
+        let _ = pool.Close();
+        return Err(e);
+    }
     let res = CaptureResources {
         hwnd: hwnd.0 as isize,
         device,
@@ -569,8 +652,7 @@ fn open_session(
         _item: item,
         pool,
         session,
-        arrived_token,
-        newest,
+        last_frame: Cell::new(None),
         pool_size,
         hdr,
     };
@@ -754,6 +836,14 @@ mod live_checks {
         find_gakumas_window().expect("game window (open the game first)")
     }
 
+    fn session_is_open() -> bool {
+        CAPTURE.run(CAPTURE_LIMIT, |slot| slot.is_some()).expect("capture thread")
+    }
+
+    fn close_session() {
+        CAPTURE.run(CAPTURE_LIMIT, release).expect("capture thread");
+    }
+
     fn private_mb() -> u64 {
         let mut pmc = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX::default();
         pmc.cb = std::mem::size_of_val(&pmc) as u32;
@@ -778,7 +868,7 @@ mod live_checks {
     fn capture_session_live_check() {
         let hwnd = init();
         let full = capture_gakumas_to_buffer(hwnd).expect("one-shot full capture");
-        assert!(RESOURCES.lock().unwrap().is_none(), "one-shot capture must release the session");
+        assert!(!session_is_open(), "one-shot capture must release the session");
         println!("LIVE one-shot full frame {}x{}", full.width(), full.height());
 
         let hold = hold_capture_session();
@@ -787,7 +877,7 @@ mod live_checks {
         for _ in 0..299 {
             crate::capture::region::capture_region(hwnd, &skip_rect()).expect("held capture");
         }
-        assert!(RESOURCES.lock().unwrap().is_some(), "a held session stays open");
+        assert!(session_is_open(), "a held session stays open");
         let s = take_capture_stats();
         let ms = |v: u64| v as f64 / s.count as f64 / 1000.0;
         println!(
@@ -812,7 +902,7 @@ mod live_checks {
         let again = capture_gakumas_to_buffer(hwnd).expect("held full capture");
         assert_eq!(again.dimensions(), full.dimensions());
         drop(hold);
-        assert!(RESOURCES.lock().unwrap().is_none(), "dropping the last hold releases the session");
+        assert!(!session_is_open(), "dropping the last hold releases the session");
         println!("LIVE threads ok; session released after the hold");
     }
 
@@ -850,7 +940,7 @@ mod live_checks {
             let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
         }
         let (tx, rx) = std::sync::mpsc::channel::<usize>();
-        let done = Arc::new(AtomicBool::new(false));
+        let done = std::sync::Arc::new(AtomicBool::new(false));
         let done2 = done.clone();
         let window = std::thread::spawn(move || unsafe {
             let hwnd = CreateWindowExW(
@@ -886,7 +976,7 @@ mod live_checks {
             }
         }
         // Reopen: a still window sends no new frame to an open session.
-        *RESOURCES.lock().unwrap() = None;
+        close_session();
         let still = capture_gakumas_to_buffer(hwnd).expect("capture of the still window");
         let area = client_area(hwnd).unwrap();
         println!("RESIZE while resizing: {ok} captured, {gave_up} given up; still {:?}", still.dimensions());
@@ -895,6 +985,65 @@ mod live_checks {
         window.join().unwrap();
         assert_eq!(still.dimensions(), (area.width, area.height));
         assert!(ok > 0, "no capture succeeded while resizing");
+    }
+
+    /// Held captures of a window of the test's own that repaints all the time, as
+    /// the game does, for `PROBE_SECS` (default 20). No game needed; a small
+    /// window shows. Prints the capture time, and fails if any capture does.
+    #[test]
+    #[ignore]
+    fn capture_repainting_window_check() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, SetWindowTextW, MSG, PM_REMOVE,
+            WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+        unsafe {
+            let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+        }
+        let secs = std::env::var("PROBE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let done2 = done.clone();
+        let window = std::thread::spawn(move || unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), windows::core::w!("0"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 556, 999, None, None, None, None,
+            )
+            .expect("test window");
+            tx.send(hwnd.0 as usize).unwrap();
+            let mut n = 0u64;
+            while !done2.load(Ordering::Relaxed) {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                n += 1;
+                let _ = SetWindowTextW(hwnd, &windows::core::HSTRING::from(n.to_string()));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+        let hwnd = HWND(rx.recv().unwrap() as *mut core::ffi::c_void);
+        let hold = hold_capture_session();
+        let first = capture_gakumas_to_buffer(hwnd).expect("first capture");
+        take_capture_stats();
+        let started = Instant::now();
+        let mut slowest = Duration::ZERO;
+        while started.elapsed() < Duration::from_secs(secs) {
+            let t = Instant::now();
+            let img = capture_gakumas_to_buffer(hwnd).expect("held capture");
+            slowest = slowest.max(t.elapsed());
+            assert_eq!(img.dimensions(), first.dimensions());
+        }
+        let s = take_capture_stats();
+        println!(
+            "REPAINT {} captures, avg {:.1} ms, slowest {} ms, session openings {} ms",
+            s.count, s.total_micros as f64 / s.count as f64 / 1000.0, slowest.as_millis(), s.phase_micros[1] / 1000
+        );
+        drop(hold);
+        assert!(!session_is_open(), "dropping the last hold releases the session");
+        done.store(true, Ordering::Relaxed);
+        window.join().unwrap();
     }
 
     /// Many held captures: capture time and memory must stay flat (M1's comparison).
@@ -935,8 +1084,8 @@ mod live_checks {
         let env = |name: &str, d: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let suspect = std::env::var("PROBE_SUSPECT").unwrap_or_else(|_| "none".into());
         let (secs, report) = (env("PROBE_SECS", 900), env("PROBE_REPORT_SECS", 60));
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let work = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let work = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (stop2, work2) = (stop.clone(), work.clone());
         let worker = match suspect.as_str() {
             "perf" => Some(std::thread::spawn(move || {
@@ -978,7 +1127,7 @@ mod live_checks {
         while started.elapsed().as_secs() < secs {
             total_n += 1;
             if reopen_every > 0 && total_n % reopen_every == 0 {
-                *RESOURCES.lock().unwrap() = None;
+                close_session();
                 work.fetch_add(1, Ordering::Relaxed);
             }
             let t = Instant::now();

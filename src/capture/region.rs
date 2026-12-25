@@ -23,7 +23,8 @@ use super::window::get_client_area_info;
 ///
 /// Returns an ImageBuffer containing the captured region in RGBA format.
 pub fn capture_region(hwnd: HWND, rel_rect: &RelativeRect) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
-    capture_and_crop(hwnd, &|| region_crop(hwnd, rel_rect), false)
+    let rel_rect = rel_rect.clone();
+    capture_and_crop(hwnd, move |hwnd| region_crop(hwnd, &rel_rect), false)
 }
 
 /// `rel_rect` of the client area in captured-frame pixels.

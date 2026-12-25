@@ -31,14 +31,14 @@ use crate::automation::lineup::{compare_lineups, Icon};
 use crate::automation::queue::OcrWorkItem;
 use crate::automation::references::ButtonReferences;
 use crate::capture::capture_gakumas_to_buffer;
-use crate::capture::screenshot::WindowSizeChanging;
+use crate::capture::screenshot::{CaptureStuck, WindowSizeChanging};
 
 /// The `Error` text for a failed wait or capture. The failures a user can act on,
 /// an expired limit (`WaitTimeout`) and frames that never fit the window
-/// (`WindowSizeChanging`), become pointed Japanese messages; every other
+/// (`WindowSizeChanging`) or never come (`CaptureStuck`), become pointed Japanese messages; every other
 /// failure keeps the English `"<prefix>: <error>"`.
 fn wait_error_message(prefix: &str, e: &anyhow::Error) -> String {
-    if e.is::<WindowSizeChanging>() {
+    if e.is::<WindowSizeChanging>() || e.is::<CaptureStuck>() {
         return "ゲーム画面を撮影できませんでした。続行しても繰り返す場合は、「フィードバック」からログを送ってください".to_string();
     }
     match e.downcast_ref::<WaitTimeout>() {
@@ -901,6 +901,14 @@ mod tests {
         let msg = wait_error_message("Start page wait failed", &e);
         assert!(msg.starts_with("ゲーム画面を撮影できませんでした"), "unexpected: {msg}");
         assert_eq!(e.to_string(), "window size kept changing during capture (session 540x960, frame 541x960)");
+    }
+
+    #[test]
+    fn a_stuck_capture_gets_the_japanese_message() {
+        let e = anyhow::Error::new(CaptureStuck { stage: "copying the frame" });
+        let msg = wait_error_message("Loading wait failed", &e);
+        assert!(msg.starts_with("ゲーム画面を撮影できませんでした"), "unexpected: {msg}");
+        assert_eq!(e.to_string(), "capture did not return within 10 s (while copying the frame)");
     }
 
     #[test]

@@ -379,10 +379,7 @@ unsafe extern "system" fn window_proc(
                 // Normal hotkeys
                 if hotkey_id == HOTKEY_ID {
                     log("Hotkey pressed! Capturing...");
-                    match capture::capture_gakumas() {
-                        Ok(path) => log(&format!("Screenshot saved: {}", paths::relative_display(&path))),
-                        Err(e) => log(&format!("Capture failed: {}", e)),
-                    }
+                    capture::capture_gakumas_in_background();
                 } else if hotkey_id == HOTKEY_CLICK_TEST {
                     log("PostMessage click test hotkey pressed!");
                     match automation::test_postmessage_click() {
