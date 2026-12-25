@@ -12,6 +12,20 @@ Format (per docs/EXECPLAN_CHANGELOG_AND_JP_NOTES.md):
 
 # 更新履歴 / Changelog
 
+## v0.13.2 — 2026-12-25
+
+Windows 10 で、実行中に画面の撮影が止まり、アプリが動かなくなる問題を修正しました
+
+- v0.13.0 と v0.13.1 を Windows 10 で使うと、開始画面やスキップボタンの待機中に撮影が止まり、停止ボタンも Ctrl+Shift+Q も効かなくなることがある問題を修正しました
+- 万一撮影が止まった場合も、約10秒（最長でも約20秒）でエラーとして終了し、アプリを再起動せずに操作できるようにしました
+- 実行中に Ctrl+Shift+S でスクリーンショットを撮っても、アプリが「応答なし」にならないようにしました
+
+### English
+- All capture calls run on one thread, with no `FrameArrived` handler. Since v0.13.0 the handler used the D3D11 device while a capture copied a frame, the likely cause of the captures that never returned on Windows 10 (#41).
+- A capture waits at most 10 s for its turn and 10 s for itself, then fails with an error that names the blocked step in the log. Closing a session is left behind after 1 s.
+- The screenshot hotkey runs in the background instead of on the window's thread.
+- A game stutter no longer reopens the capture session: the wait for a new frame is 1 s instead of 200 ms.
+
 ## v0.13.1 — 2026-12-24
 
 HDRディスプレイや、さまざまなウィンドウサイズでも、ボタンの検出とスコアの読み取りができるようになりました
