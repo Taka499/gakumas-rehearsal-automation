@@ -24,14 +24,16 @@ function Get-ReleaseRustFlags {
 }
 
 # Runs cargo with those flags, and leaves the caller's environment as it was. The exit
-# status is in $LASTEXITCODE.
+# status is in $LASTEXITCODE. NDEBUG is for the C code some dependencies bundle: its
+# assert() stores the source path too, where rustc's flags do not reach.
 function Invoke-ReleaseCargo([string[]]$CargoArgs) {
-    $before = $env:CARGO_ENCODED_RUSTFLAGS
+    $before = $env:CARGO_ENCODED_RUSTFLAGS, $env:CFLAGS
     try {
         $env:CARGO_ENCODED_RUSTFLAGS = Get-ReleaseRustFlags
+        $env:CFLAGS = "$env:CFLAGS -DNDEBUG".Trim()
         & cargo @CargoArgs
     }
-    finally { $env:CARGO_ENCODED_RUSTFLAGS = $before }
+    finally { $env:CARGO_ENCODED_RUSTFLAGS, $env:CFLAGS = $before }
 }
 
 # Whether a file holds the path of the user folder, as UTF-8 or UTF-16 text.
