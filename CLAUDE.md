@@ -86,7 +86,7 @@ Build emits ~30 expected warnings (unused `pub use` re-exports, OCR dead code); 
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1          # cargo build --release
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -Kill    # stop a running instance first
 cargo build --release                                                # bare form (only safe if the app is closed; never publish it:
-                                                                     # only the scripts keep local paths out of the exe, scripts/release-flags.ps1)
+                                                                     # only the scripts keep local paths out of the exe, scripts/release-build.ps1)
 
 # Create release package with proper folder structure (also guards the running app)
 powershell -ExecutionPolicy Bypass -File scripts/package-release.ps1

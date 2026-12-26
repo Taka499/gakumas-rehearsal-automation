@@ -24,8 +24,8 @@ if ($running) {
 
 # Build release
 Write-Host "Building release binary..." -ForegroundColor Yellow
-. (Join-Path $PSScriptRoot "release-flags.ps1")
-cargo build --release
+. (Join-Path $PSScriptRoot "release-build.ps1")
+Invoke-ReleaseCargo @('build', '--release')
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Build failed!" -ForegroundColor Red
     exit 1
@@ -64,12 +64,9 @@ if (-not (Test-Path $exePath)) {
     exit 1
 }
 # The exe is published: refuse one that names the builder's user folder.
-$exeText = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Resolve-Path $exePath).Path))
-foreach ($folder in $env:USERPROFILE, $env:USERPROFILE.Replace("\", "/")) {
-    if ($exeText.IndexOf($folder, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-        Write-Host "ERROR: the exe contains the path of your user folder (see scripts/release-flags.ps1)." -ForegroundColor Red
-        exit 1
-    }
+if (Test-HasUserFolder $exePath) {
+    Write-Host "ERROR: the exe contains the path of your user folder (see scripts/release-build.ps1)." -ForegroundColor Red
+    exit 1
 }
 Copy-Item $exePath $releaseDir
 Write-Host "Copied gakumas-rehearsal-automation.exe" -ForegroundColor Green
