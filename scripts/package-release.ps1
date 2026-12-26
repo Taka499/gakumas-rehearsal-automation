@@ -24,6 +24,7 @@ if ($running) {
 
 # Build release
 Write-Host "Building release binary..." -ForegroundColor Yellow
+. (Join-Path $PSScriptRoot "release-flags.ps1")
 cargo build --release
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Build failed!" -ForegroundColor Red
@@ -61,6 +62,14 @@ $exePath = "target/release/gakumas-rehearsal-automation.exe"
 if (-not (Test-Path $exePath)) {
     Write-Host "Error: Executable not found at $exePath" -ForegroundColor Red
     exit 1
+}
+# The exe is published: refuse one that names the builder's user folder.
+$exeText = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Resolve-Path $exePath).Path))
+foreach ($folder in $env:USERPROFILE, $env:USERPROFILE.Replace("\", "/")) {
+    if ($exeText.IndexOf($folder, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        Write-Host "ERROR: the exe contains the path of your user folder (see scripts/release-flags.ps1)." -ForegroundColor Red
+        exit 1
+    }
 }
 Copy-Item $exePath $releaseDir
 Write-Host "Copied gakumas-rehearsal-automation.exe" -ForegroundColor Green

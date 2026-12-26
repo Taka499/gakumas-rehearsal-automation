@@ -38,6 +38,10 @@ if (-not $CargoArgs -or $CargoArgs.Count -eq 0) {
     $CargoArgs = @('build', '--release')
 }
 
+if ($CargoArgs -contains '--release') {
+    . (Join-Path $PSScriptRoot "release-flags.ps1")
+}
+
 Write-Host "> cargo $($CargoArgs -join ' ')" -ForegroundColor Cyan
 & cargo @CargoArgs
 exit $LASTEXITCODE
