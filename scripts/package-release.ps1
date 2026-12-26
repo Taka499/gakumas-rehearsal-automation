@@ -24,7 +24,8 @@ if ($running) {
 
 # Build release
 Write-Host "Building release binary..." -ForegroundColor Yellow
-cargo build --release
+. (Join-Path $PSScriptRoot "release-build.ps1")
+Invoke-ReleaseCargo @('build', '--release')
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Build failed!" -ForegroundColor Red
     exit 1
@@ -60,6 +61,11 @@ Write-Host ""
 $exePath = "target/release/gakumas-rehearsal-automation.exe"
 if (-not (Test-Path $exePath)) {
     Write-Host "Error: Executable not found at $exePath" -ForegroundColor Red
+    exit 1
+}
+# The exe is published: refuse one that names the builder's user folder.
+if (Test-HasUserFolder $exePath) {
+    Write-Host "ERROR: the exe contains the path of your user folder (see scripts/release-build.ps1)." -ForegroundColor Red
     exit 1
 }
 Copy-Item $exePath $releaseDir

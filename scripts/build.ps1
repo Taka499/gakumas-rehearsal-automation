@@ -39,5 +39,6 @@ if (-not $CargoArgs -or $CargoArgs.Count -eq 0) {
 }
 
 Write-Host "> cargo $($CargoArgs -join ' ')" -ForegroundColor Cyan
-& cargo @CargoArgs
+. (Join-Path $PSScriptRoot "release-build.ps1")
+if (Test-ReleaseArgs $CargoArgs) { Invoke-ReleaseCargo $CargoArgs } else { & cargo @CargoArgs }
 exit $LASTEXITCODE
