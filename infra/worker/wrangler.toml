@@ -26,6 +26,13 @@ dataset = "dist_metrics"
 binding = "HISTORY"
 id = "6bd8c0bf0edc4c22b55624d7eb31c0b0"
 
+# Private bucket for the start-page images sent through /upload (upload.mjs).
+# Create it once, before the first deploy with this binding:
+# `npx wrangler r2 bucket create start-page-samples`.
+[[r2_buckets]]
+binding = "UPLOADS"
+bucket_name = "start-page-samples"
+
 # Nightly rollup at 02:30 UTC (11:30 JST): aggregates yesterday's events
 # into KV, backfilling up to 7 days of missed runs. Needs the
 # CF_ANALYTICS_TOKEN secret (API token with Account Analytics: Read).
