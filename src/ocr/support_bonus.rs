@@ -57,25 +57,47 @@ impl fmt::Display for Bonus {
 /// What is known about the bonus a session ran with.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionBonus {
-    /// The value at the first and, when it differs, at the latest start.
-    Values(Bonus, Option<Bonus>),
+    /// The value at the first and at the latest start; `between` when it was
+    /// another one for some of the runs in between.
+    Values { first: Bonus, latest: Bonus, between: bool },
     /// The area as captured, because its value could not be read.
     Picture(Picture),
 }
 
 impl SessionBonus {
     /// From the session's start pages, oldest first; `None` without any.
-    pub fn from_pages(pages: &[Picture]) -> Option<Self> {
+    pub fn from_pages(pages: impl IntoIterator<Item = Picture>) -> Option<Self> {
         let mut values: Vec<Bonus> = Vec::new();
         for page in pages {
-            match read(page) {
-                Some(value) if values.contains(&value) => {}
+            match read(&page) {
                 Some(value) => values.push(value),
-                None => return Some(Self::Picture(crop(page))),
+                None => return Some(Self::Picture(crop(&page))),
             }
         }
-        let first = *values.first()?;
-        Some(Self::Values(first, values.last().copied().filter(|v| *v != first)))
+        let (first, latest) = (*values.first()?, *values.last()?);
+        let between = values.iter().any(|v| *v != first && *v != latest)
+            || first == latest && values.iter().any(|v| *v != first);
+        Some(Self::Values { first, latest, between })
+    }
+}
+
+/// Whether two start pages show the same bonus: the same value or, when neither can
+/// be read, the same picture.
+pub fn same(a: &Picture, b: &Picture) -> bool {
+    /// Largest mean difference (0-255) between two captures of one picture.
+    const SAME_PICTURE: f32 = 2.0;
+    match (read(a), read(b)) {
+        (None, None) => {
+            let (w, h) = AREA_SIZE;
+            let sized = |p| image::imageops::resize(&crop(p), w, h, FilterType::Triangle);
+            let sum: u64 = sized(a)
+                .iter()
+                .zip(sized(b).iter())
+                .map(|(p, q)| u64::from(p.abs_diff(*q)))
+                .sum();
+            sum as f32 / (w * h * 4) as f32 <= SAME_PICTURE
+        }
+        (a, b) => a == b,
     }
 }
 
@@ -319,6 +341,42 @@ mod tests {
         }
     }
 
+    /// A window of another shape moves the text in the area; a page still fading in or
+    /// another brightness changes its contrast.
+    #[test]
+    fn a_distorted_area_is_never_read_wrong() {
+        let shapes = load_shapes().unwrap();
+        let mut unread = 0;
+        for (value, width, area) in fixtures() {
+            let mut check = |changed: &Picture, how: String| {
+                let got = read_area(changed, &shapes);
+                assert!(got.is_none() || got == Some(value), "{value} at {width}, {how}: {got:?}");
+                unread += u32::from(got.is_none());
+            };
+            for (dx, dy) in (-40..=40).step_by(10).flat_map(|x| (-16..=16).step_by(8).map(move |y| (x, y))) {
+                let mut moved = Picture::from_pixel(area.width(), area.height(), *area.get_pixel(24, 50));
+                image::imageops::replace(&mut moved, &area, dx, dy);
+                check(&moved, format!("moved by {dx}, {dy}"));
+            }
+            let mix = |to: f32, share: f32, gamma: f32| {
+                let mut out = area.clone();
+                for c in out.pixels_mut().flat_map(|p| &mut p.0[..3]) {
+                    let v = (f32::from(*c) / 255.0).powf(gamma) * 255.0;
+                    *c = (v + (to - v) * share).round() as u8;
+                }
+                out
+            };
+            for share in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                check(&mix(0.0, share, 1.0), format!("{share} black"));
+                check(&mix(255.0, share, 1.0), format!("{share} white"));
+            }
+            for gamma in [0.4, 0.6, 0.8, 1.3] {
+                check(&mix(0.0, 0.0, gamma), format!("gamma {gamma}"));
+            }
+        }
+        assert!(unread > 0, "the hardest of these are meant to be beyond reading");
+    }
+
     #[test]
     fn covered_cut_or_empty_areas_are_unreadable() {
         let shapes = load_shapes().unwrap();
@@ -364,11 +422,17 @@ mod tests {
     #[test]
     fn a_session_shows_its_first_and_latest_bonus_or_the_unreadable_picture() {
         let (a, b, c) = (page(1812), page(1854), page(1856));
-        let of = |pages: &[&Picture]| SessionBonus::from_pages(&pages.iter().map(|p| (*p).clone()).collect::<Vec<_>>());
+        let of = |pages: &[&Picture]| SessionBonus::from_pages(pages.iter().map(|p| (*p).clone()));
+        let values = |first, latest, between| {
+            Some(SessionBonus::Values { first: Bonus(first), latest: Bonus(latest), between })
+        };
         assert_eq!(of(&[]), None);
-        assert_eq!(of(&[&a, &a]), Some(SessionBonus::Values(Bonus(1812), None)));
-        assert_eq!(of(&[&a, &b]), Some(SessionBonus::Values(Bonus(1812), Some(Bonus(1854)))));
-        assert_eq!(of(&[&a, &b, &c]), Some(SessionBonus::Values(Bonus(1812), Some(Bonus(1856)))));
+        assert_eq!(of(&[&a, &a]), values(1812, 1812, false));
+        assert_eq!(of(&[&a, &b]), values(1812, 1854, false));
+        assert_eq!(of(&[&a, &a, &b, &b]), values(1812, 1854, false));
+        assert_eq!(of(&[&a, &b, &c]), values(1812, 1856, true));
+        assert_eq!(of(&[&a, &b, &a]), values(1812, 1812, true));
+        assert_eq!(of(&[&a, &b, &c, &b]), values(1812, 1854, true));
         let blank = Picture::from_pixel(720, 1280, Rgba([0, 60, 200, 255]));
         assert_eq!(of(&[&a, &blank]), Some(SessionBonus::Picture(crop(&blank))));
         assert_eq!(Bonus(808).to_string(), "8.08");

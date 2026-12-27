@@ -276,8 +276,9 @@ fn draw_header(
 /// name and value, or what the game showed when that could not be read.
 fn draw_bonus(root: &DrawingArea<BitMapBackend, Shift>, bonus: &SessionBonus, x: i32, y: i32) -> Result<()> {
     let value = match bonus {
-        SessionBonus::Values(value, None) => format!("{value}%"),
-        SessionBonus::Values(first, Some(latest)) => format!("{first}→{latest}%"),
+        SessionBonus::Values { first, latest, between: true } => format!("{first}→…→{latest}%"),
+        SessionBonus::Values { first, latest, .. } if first == latest => format!("{first}%"),
+        SessionBonus::Values { first, latest, .. } => format!("{first}→{latest}%"),
         SessionBonus::Picture(picture) => {
             if picture.width() == 0 || picture.height() == 0 {
                 return Ok(());
@@ -781,8 +782,12 @@ mod tests {
             rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<u8>>()
         };
         let (w, rows) = (CARD_W as i32, (middle, MARGIN + icon.1 as i32 + HEADER_GAP / 2));
-        for (latest, text) in [(None, "18.82%"), (Some(Bonus(1896)), "18.82→18.96%")] {
-            let rgb = draw(&SessionBonus::Values(Bonus(1882), latest));
+        for (latest, between, text) in [
+            (1882, false, "18.82%"),
+            (1896, false, "18.82→18.96%"),
+            (1896, true, "18.82→…→18.96%"),
+        ] {
+            let rgb = draw(&SessionBonus::Values { first: Bonus(1882), latest: Bonus(latest), between });
             let name = ink(&rgb, w, (left, split), rows);
             let font = (fonts::TEXT, BONUS_NAME_PX, FontStyle::Normal);
             assert!(name == shape_alone("サポートボーナス", font), "name");
@@ -825,12 +830,17 @@ mod tests {
             .collect();
         let tight = [vec![1_199_234; 60], vec![1_199_300; 41], vec![2_999_999]].concat();
         let dir = std::env::temp_dir();
+        let values = |first, latest, between| SessionBonus::Values {
+            first: Bonus(first),
+            latest: Bonus(latest),
+            between,
+        };
         let area = image::open("tests/fixtures/support_bonus/13.18_541.png").unwrap().to_rgba8();
         for (name, scores, icon, bonus) in [
-            ("wide", wide.clone(), icons.as_ref().map(|i| i.0[5].clone()), SessionBonus::Values(Bonus(1896), None)),
-            ("tight", tight, icons.as_ref().map(|i| i.0[5].clone()), SessionBonus::Values(Bonus(1882), Some(Bonus(1896)))),
+            ("wide", wide.clone(), icons.as_ref().map(|i| i.0[5].clone()), values(1896, 1896, false)),
+            ("tight", tight, icons.as_ref().map(|i| i.0[5].clone()), values(1882, 1896, true)),
             ("unread", wide.clone(), icons.as_ref().map(|i| i.0[5].clone()), SessionBonus::Picture(area)),
-            ("plain", wide, None, SessionBonus::Values(Bonus(808), None)),
+            ("plain", wide, None, values(808, 808, false)),
         ] {
             let (w, h, rgba) = render_column_card_rgba(&column(&scores), &scores, icon.as_ref(), Some(&bonus)).unwrap();
             let file = dir.join(format!("card_{name}.png"));
