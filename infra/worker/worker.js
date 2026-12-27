@@ -49,7 +49,7 @@ export default {
     }
   },
 
-  // Nightly (cron in wrangler.toml): preserve per-day aggregates in KV
+  // Nightly (cron in cloudflare.config.ts): preserve per-day aggregates in KV
   // before Analytics Engine's ~90-day retention discards the raw events.
   async scheduled(event, env, ctx) {
     ctx.waitUntil(rollup(env));
@@ -91,7 +91,7 @@ async function recordEvent(env, request, type, extra) {
 }
 
 // Truncated SHA-256(ip|utc-date|salt). Irreversible without the salt
-// (a wrangler secret), and a different value every UTC day, so buckets
+// (a Worker secret), and a different value every UTC day, so buckets
 // cannot be chained into a cross-day profile.
 async function dailyBucket(ip, day, salt) {
   const data = new TextEncoder().encode(`${ip}|${day}|${salt}`);
@@ -297,7 +297,7 @@ function ghHeaders(env) {
     "User-Agent": `${DOMAIN}-dist-worker`,
     Accept: "application/vnd.github+json",
   };
-  // Optional: `wrangler secret put GITHUB_TOKEN` (the BOT's PAT, never a
+  // Optional: `cf workers secrets update GITHUB_TOKEN` (the BOT's PAT, never a
   // personal one) if anonymous rate limits ever become a problem.
   if (env.GITHUB_TOKEN) headers.Authorization = `Bearer ${env.GITHUB_TOKEN}`;
   return headers;

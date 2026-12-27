@@ -14,12 +14,14 @@ Hostname policy: each tia-tools app lives on its own single-level subdomain; the
 
 ## Deploy
 
-Requires Node.js. Run from this directory (`infra/worker/`):
+Requires Node.js. Uses Cloudflare's `cf` CLI, configured in `cloudflare.config.ts`; `cf` bundles the Worker with Wrangler, which is why `package.json` lists both. Run from this directory (`infra/worker/`):
 
-    npx wrangler login      # MUST be the PROJECT Cloudflare account (the one holding tia.run), not a personal one
-    npx wrangler deploy
+    npm install                 # once, and after package.json changes
+    npx cf auth login           # MUST be the PROJECT Cloudflare account (the one holding tia.run), not a personal one
+    npx cf deploy --dry-run     # builds and lists the bindings; uploads nothing
+    npx cf deploy
 
-The `custom_domain` route in `wrangler.toml` makes Cloudflare attach the Worker to `rehearsal-automation.tia.run` and manage DNS automatically — no manual DNS records.
+`domains` in `cloudflare.config.ts` makes Cloudflare attach the Worker to `rehearsal-automation.tia.run` and manage DNS automatically — no manual DNS records.
 
 ## Verify
 
@@ -35,7 +37,7 @@ Before the first release exists on the dist repo, `/latest.json` returns 502 "No
 
 Every `/latest.json` hit records a `check` event and every resolved `/download...` hit a `download` event into the Analytics Engine dataset `dist_metrics` (binding `METRICS`). Dimensions: event type, client app version (parsed from the updater's User-Agent; empty for browsers), country, a daily-rotating salted IP hash (`HASH_SALT` secret; raw IPs never stored), and the asset name for downloads. A nightly cron (`30 2 * * *` UTC) aggregates each finished UTC day into KV (binding `HISTORY`) under `daily/<YYYY-MM-DD>` — permanent history, since Analytics Engine keeps raw events only ~90 days — backfilling up to 7 missed days. Read the numbers with `python scripts/dist_stats.py` from the repo root (token in the repo-root `.env`).
 
-Secrets on this Worker: `HASH_SALT` (random, regenerable at the cost of one day's unique-count continuity) and `CF_ANALYTICS_TOKEN` (API token, Account Analytics: Read — if rollup keys stop appearing, this token has expired; recreate and `npx wrangler secret put CF_ANALYTICS_TOKEN`).
+Secrets on this Worker: `HASH_SALT` (random, regenerable at the cost of one day's unique-count continuity) and `CF_ANALYTICS_TOKEN` (API token, Account Analytics: Read — if rollup keys stop appearing, this token has expired; recreate and `npx cf workers secrets update CF_ANALYTICS_TOKEN --worker tia-run-dist`).
 
 One-time account prerequisites (already done; recorded because both fail deploys confusingly if absent): Analytics Engine must be enabled in the dashboard (error 10089), and the account needs a workers.dev subdomain for cron schedules to attach (error 10063) — ours is `tia-tools-dev.workers.dev`, unused by this Worker.
 
@@ -45,14 +47,15 @@ One-time account prerequisites (already done; recorded because both fail deploys
 
 One-time setup, before the first deploy with the binding (R2 must be enabled for the account in the dashboard):
 
-    npx wrangler r2 bucket create start-page-samples
+    npx cf r2 buckets create --name start-page-samples
 
-Leave the bucket's public access off. Download the images from the dashboard (R2 → `start-page-samples`), or one at a time:
+Leave the bucket's public access off. Download the images from the dashboard (R2 → `start-page-samples`), or list them and fetch one at a time, in Git Bash (`>` in Windows PowerShell damages the image):
 
-    npx wrangler r2 object get start-page-samples/start-page/<day>/<sha256>.png --remote --file page.png
+    npx cf r2 objects list --bucket-name start-page-samples --per-page 1000
+    npx cf r2 objects get start-page/<day>/<sha256>.png --bucket-name start-page-samples > page.png
 
 Tests, from the repository root (no packages needed): `node --test infra/worker/upload.test.mjs`
 
 ## Rate limits
 
-Anonymous GitHub API allows 60 req/hr per egress IP; the 5-minute edge cache keeps usage far below that. If it ever becomes a problem: `npx wrangler secret put GITHUB_TOKEN` with the **bot's** PAT (never a personal one, per ADR-0011).
+Anonymous GitHub API allows 60 req/hr per egress IP; the 5-minute edge cache keeps usage far below that. If it ever becomes a problem: `npx cf workers secrets update GITHUB_TOKEN --worker tia-run-dist`, declared in `cloudflare.config.ts`, with the **bot's** PAT (never a personal one, per ADR-0011).
