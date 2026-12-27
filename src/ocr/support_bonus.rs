@@ -412,7 +412,7 @@ mod tests {
         let shapes = load_shapes().unwrap();
         check_each(&fixtures(), |value, width, area| {
             let scaled = |x: u32| x * area.width() / 190;
-            for (x, patch) in (50..142).step_by(4).flat_map(|x| [4, 8, 12].map(|w| (x, w))) {
+            for (x, patch) in (48..142).step_by(3).flat_map(|x| [4, 8, 12].map(|w| (x, w))) {
                 let mut covered = area.clone();
                 let patch_area = Picture::from_pixel(scaled(patch), area.height(), *area.get_pixel(24, 40));
                 image::imageops::replace(&mut covered, &patch_area, i64::from(scaled(x)), 0);
