@@ -20,6 +20,8 @@ __pycache__/
 
 # Cloudflare Worker local artifacts (infra/worker)
 .wrangler/
+.cloudflare/
+node_modules/
 
 # Release signing keys (per docs/EXECPLAN_RELEASE_SIGNING.md). The minisign
 # SECRET key must never be committed; the canonical copy lives outside the
