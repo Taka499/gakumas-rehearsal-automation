@@ -244,6 +244,14 @@ impl FileLineupGate {
     }
 }
 
+/// A run is over only once its gate is dropped, so the page of one run is kept before
+/// the next run of the session looks at the pages.
+impl Drop for FileLineupGate {
+    fn drop(&mut self) {
+        self.wait_for_bonus();
+    }
+}
+
 impl LineupGate for FileLineupGate {
     fn check(&mut self, page: &Icon) -> LineupVerdict {
         match load_start_page(&self.session_dir) {
@@ -272,8 +280,11 @@ impl LineupGate for FileLineupGate {
                 if cmp.matched {
                     self.wait_for_bonus(); // keeps the pages in order
                     let (dir, page) = (self.session_dir.clone(), page.clone());
-                    self.bonus_worker =
-                        Some(std::thread::spawn(move || keep_changed_bonus(&dir, &saved, &page)));
+                    self.bonus_worker = std::thread::Builder::new()
+                        .name("support-bonus".to_string())
+                        .spawn(move || keep_changed_bonus(&dir, &saved, &page))
+                        .inspect_err(|e| crate::log(&format!("Lineup: support bonus not kept: {e}")))
+                        .ok();
                     LineupVerdict::Matched
                 } else {
                     LineupVerdict::Mismatch(MISMATCH_MESSAGE.to_string())
@@ -466,6 +477,20 @@ mod tests {
         start(&blank);
         assert_eq!(files(), 6);
         assert_eq!(session_bonus(&dir), Some(SessionBonus::Picture(support_bonus::crop(&blank))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_that_is_over_has_kept_its_changed_bonus() {
+        let dir = std::env::temp_dir().join(format!("lineup_runs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let regions = crate::automation::config::AutomationConfig::default().icon_regions;
+        for (n, value) in ["18.12", "18.54", "18.56", "18.12"].into_iter().enumerate() {
+            // One gate for each run, as in the runner.
+            FileLineupGate::new(dir.clone(), regions, 20.0).check(&page_with_bonus(value));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), n + 1);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
