@@ -41,7 +41,7 @@ One-time account prerequisites (already done; recorded because both fail deploys
 
 ## Start-page uploads
 
-`/upload` (`upload.mjs`, page in `upload_page.mjs`) takes PNG images shaped like the game window (9:16), at most 12 MB each, 20 a day per sender and 200 a day in total. The link is shared by hand; the app does not point to it. Images go to the private R2 bucket `start-page-samples` as `start-page/<UTC day>/<sha256>.png`, with their width and height as object metadata. Nothing about the sender is kept: PNG metadata is removed, and the limits count keys under `up/` in the `HISTORY` namespace, named after the daily-rotating hash (per `docs/adr/0012`), which expire after two days.
+`/upload` (`upload.mjs`, page in `upload_page.mjs`) takes PNG images shaped like the game window (9:16), at most 12 MB each, 20 a day per sender and 400 a day in total. The link is shared by hand; the app does not point to it. Images go to the private R2 bucket `start-page-samples` as `start-page/<UTC day>/<sha256>.png`, with their width and height as object metadata. Nothing about the sender is kept: PNG metadata is removed, and the limits count keys under `up/` in the `HISTORY` namespace, named after the daily-rotating hash (per `docs/adr/0012`), which expire after two days.
 
 One-time setup, before the first deploy with the binding (R2 must be enabled for the account in the dashboard):
 

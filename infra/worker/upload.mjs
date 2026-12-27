@@ -12,7 +12,7 @@ import { PAGE } from "./upload_page.mjs";
 
 const MAX_BYTES = 12 * 1024 * 1024;
 const PER_SENDER = 20; // images per day and sender
-const PER_DAY = 200; // images per day in total: bounds what abuse can store
+const PER_DAY = 400; // images per day in total: bounds what abuse can store
 const LIMIT_TTL = 172800; // seconds
 
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];

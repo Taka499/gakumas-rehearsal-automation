@@ -96,9 +96,10 @@ test("one sender's limit does not stop another; the day's total stops everyone",
   assert.equal((await post(env, png(720, 1281))).status, 429);
   assert.equal((await post(env, png(720, 1281), { "CF-Connecting-IP": "192.0.2.2" })).status, 200);
   const day = [...env.limits.keys()][0].split("/")[1];
-  for (let i = 0; i < 200; i++) env.limits.set(`up/${day}/other/${i}`, {});
+  while (env.limits.size < 399) env.limits.set(`up/${day}/other/${env.limits.size}`, {});
+  assert.equal((await post(env, png(721, 1282), { "CF-Connecting-IP": "192.0.2.3" })).status, 200);
   assert.equal((await post(env, png(720, 1282), { "CF-Connecting-IP": "192.0.2.3" })).status, 429);
-  assert.equal(env.images.size, 21);
+  assert.equal(env.images.size, 22);
 });
 
 test("an image sent again is accepted without another write", async () => {
