@@ -16,6 +16,9 @@ export default defineConfig({
     // intentionally unbound. Second-level subdomains (dl.x.tia.run) would NOT be
     // covered by the zone's free Universal SSL: don't add them (docs/adr/0014).
     domains: ["rehearsal-automation.tia.run"],
+    // The domain is the only address: no workers.dev one, no preview URLs.
+    workersDev: false,
+    previewUrls: false,
     triggers: [
       // Nightly rollup at 02:30 UTC (11:30 JST): aggregates yesterday's events into
       // KV, backfilling up to 7 days of missed runs.
