@@ -16,11 +16,15 @@ const PER_DAY = 200; // images per day in total: bounds what abuse can store
 const LIMIT_TTL = 172800; // seconds
 
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
+/** The only chunks a stored image keeps: size, palette, pixels, end. */
+const PICTURE_CHUNKS = ["IHDR", "PLTE", "IDAT", "IEND"];
 
 /**
  * The PNG without its metadata, and its size; null when `bytes` is not a whole
- * PNG. Keeps only the chunks needed to show the picture (upper-case first letter)
- * and drops anything after the end of the image.
+ * PNG. Keeps only the chunks that hold the picture and drops anything after its
+ * end. The pixels are not decoded: that costs more CPU time than a request gets
+ * on the free plan, and an image that does not decode harms only its sender's own
+ * contribution (the page has already refused it, since the browser decodes it).
  */
 export function cleanPng(bytes) {
   if (bytes.length < 33 || PNG_SIGNATURE.some((b, i) => bytes[i] !== b)) return null;
@@ -33,15 +37,28 @@ export function cleanPng(bytes) {
     if (end > bytes.length) return null;
     const type = String.fromCharCode(...bytes.subarray(at + 4, at + 8));
     if (size === null) {
-      if (type !== "IHDR" || end !== at + 25) return null;
+      if (type !== "IHDR" || end !== at + 25 || !isHeader(bytes.subarray(at + 16, at + 21))) return null;
       size = { width: view.getUint32(at + 8), height: view.getUint32(at + 12) };
     }
     if (type === "IDAT") hasData = true;
-    if (/^[A-Z]/.test(type)) kept.push(bytes.subarray(at, end));
+    if (type === "PLTE" && end - at - 12 > 768) return null;
+    if (type === "IEND" && end !== at + 12) return null;
+    if (PICTURE_CHUNKS.includes(type)) kept.push(bytes.subarray(at, end));
     if (type === "IEND") return hasData ? { ...size, png: concat(kept) } : null;
     at = end;
   }
   return null;
+}
+
+/** Whether IHDR's five fields after the size are ones the PNG format defines. */
+function isHeader([depth, colour, compression, filter, interlace]) {
+  return (
+    [1, 2, 4, 8, 16].includes(depth) &&
+    [0, 2, 3, 4, 6].includes(colour) &&
+    compression === 0 &&
+    filter === 0 &&
+    interlace <= 1
+  );
 }
 
 function concat(parts) {
@@ -80,7 +97,8 @@ export async function receiveUpload(env, request, day, bucket) {
 
   // One key per image, not a counter: KV takes one write per second and key.
   const { keys } = await env.HISTORY.list({ prefix: `up/${day}/` });
-  const mine = keys.filter((k) => k.name.startsWith(`up/${day}/${bucket}/`)).length;
+  const names = keys.map((k) => k.name);
+  const mine = names.filter((name) => name.startsWith(`up/${day}/${bucket}/`)).length;
   if (mine >= PER_SENDER || keys.length >= PER_DAY) return answer(429, "limit");
 
   const bytes = new Uint8Array(await request.arrayBuffer());
@@ -90,7 +108,10 @@ export async function receiveUpload(env, request, day, bucket) {
 
   const digest = await crypto.subtle.digest("SHA-256", image.png);
   const sha = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-  await env.HISTORY.put(`up/${day}/${bucket}/${sha.slice(0, 16)}`, "1", { expirationTtl: LIMIT_TTL });
+  const limitKey = `up/${day}/${bucket}/${sha.slice(0, 16)}`;
+  // Sent earlier today: it is stored already, and writing it again would not count.
+  if (names.includes(limitKey)) return answer(200);
+  await env.HISTORY.put(limitKey, "1", { expirationTtl: LIMIT_TTL });
   await env.UPLOADS.put(`start-page/${day}/${sha}.png`, image.png, {
     httpMetadata: { contentType: "image/png", cacheControl: "private, no-cache" },
     customMetadata: { width: String(image.width), height: String(image.height) },

@@ -65,7 +65,7 @@ test("a start page is stored under its hash, with its size and without its sende
 
 test("metadata and trailing bytes are not stored", async () => {
   const env = fakeEnv();
-  await post(env, png(720, 1280, [chunk("tEXt", "Author\0someone")], "hidden"));
+  await post(env, png(720, 1280, [chunk("tEXt", "Author\0someone"), chunk("ABCD", "someone")], "hidden"));
   const [{ value }] = env.images.values();
   assert.deepEqual(Buffer.from(value), png(720, 1280));
 });
@@ -78,6 +78,10 @@ test("anything but a whole game-shaped PNG is refused", async () => {
     assert.equal(env.images.size, 0);
   }
   assert.equal(cleanPng(Buffer.alloc(0)), null);
+  const oddHeader = png(720, 1280);
+  oddHeader[25] = 7; // no such colour type
+  assert.equal(cleanPng(oddHeader), null);
+  assert.equal(cleanPng(png(720, 1280, [chunk("PLTE", Buffer.alloc(771))])), null);
   for (const [width, height] of [[720, 1280], [721, 1281], [540, 960], [1440, 2560]]) assert.ok(isGameShape({ width, height }));
 });
 
@@ -90,6 +94,19 @@ test("one sender's limit does not stop another; the day's total stops everyone",
   for (let i = 0; i < 200; i++) env.limits.set(`up/${day}/other/${i}`, {});
   assert.equal((await post(env, png(720, 1282), { "CF-Connecting-IP": "192.0.2.3" })).status, 429);
   assert.equal(env.images.size, 21);
+});
+
+test("an image sent again is accepted without another write", async () => {
+  const env = fakeEnv();
+  let writes = 0;
+  for (const store of [env.HISTORY, env.UPLOADS]) {
+    const put = store.put;
+    store.put = (...args) => (writes++, put(...args));
+  }
+  for (let i = 0; i < 3; i++) assert.equal((await post(env, png(720, 1280))).status, 200);
+  assert.equal(writes, 2);
+  assert.equal((await post(env, png(720, 1280), { "CF-Connecting-IP": "192.0.2.2" })).status, 200);
+  assert.equal(writes, 4);
 });
 
 test("too large, other sites and a missing binding are refused", async () => {
