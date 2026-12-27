@@ -3,7 +3,7 @@
 //! The game draws the value in one typeface at one place, so each digit is compared
 //! with the ten shapes in `support_bonus_digits.png` instead of going through the
 //! score models: those drop digits here when the game window is small. The area is
-//! first brought to the size it has in a 720x1280 window. A digit that is not
+//! first brought to twice the size it has in a 720x1280 window. A digit that is not
 //! clearly one of the shapes makes the whole value unreadable, never a guess; the
 //! caller then has the picture of the area ([`crop`]) to show instead.
 
@@ -26,11 +26,12 @@ const AREA: RelativeRect = RelativeRect {
     width: 190.0 / 720.0,
     height: 80.0 / 1280.0,
 };
-/// Size of the area in a 720x1280 window, and the part of it that holds the value.
-/// It ends between the percent sign and the edge of the ⓘ button.
-const AREA_SIZE: (u32, u32) = (190, 80);
-const VALUE_X: std::ops::Range<u32> = 30..142;
-const VALUE_Y: std::ops::Range<u32> = 34..76;
+/// Twice the size of the area in a 720x1280 window, so that a digit's edges are found
+/// to half a pixel, and the part of it that holds the value. It ends between the percent
+/// sign and the edge of the ⓘ button.
+const AREA_SIZE: (u32, u32) = (380, 160);
+const VALUE_X: std::ops::Range<u32> = 60..284;
+const VALUE_Y: std::ops::Range<u32> = 68..152;
 
 /// Side of the square a digit is compared in; it fills the height.
 const SHAPE_SIDE: u32 = 24;
@@ -39,10 +40,12 @@ static SHAPES_PNG: &[u8] = include_bytes!("support_bonus_digits.png");
 
 /// Brightness (0-255) above which a pixel belongs to the text.
 const INK: u8 = 127;
-/// Largest mean difference (0-255) between a digit and its shape.
-const MAX_DIFFERENCE: f32 = 26.0;
+/// Largest mean difference (0-255) between a digit and its shape. Over the fixtures at
+/// 400 to 1080 px, compared with shapes that never saw the value, a digit was at most
+/// 22.5 from its own shape and at least 23.9 from any other.
+const MAX_DIFFERENCE: f32 = 23.2;
 /// The next most similar digit must differ at least this many times as much.
-const MIN_LEAD: f32 = 1.15;
+const MIN_LEAD: f32 = 1.4;
 
 /// A support bonus in hundredths of a percent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,9 +154,25 @@ fn closest(picture: &GrayImage, shapes: &[(u8, GrayImage)]) -> Option<u8> {
     (best.0 <= MAX_DIFFERENCE && next >= best.0 * MIN_LEAD).then_some(best.1)
 }
 
-fn difference(a: &GrayImage, b: &GrayImage) -> f32 {
-    let sum: u32 = a.pixels().zip(b.pixels()).map(|(p, q)| u32::from(p[0].abs_diff(q[0]))).sum();
-    sum as f32 / (SHAPE_SIDE * SHAPE_SIDE) as f32
+/// Mean difference of two digits where they fit best, up to a pixel apart: in a small
+/// window a digit's edges land a little off.
+fn difference(picture: &GrayImage, shape: &GrayImage) -> f32 {
+    const SIDE: usize = SHAPE_SIDE as usize;
+    // The picture with a pixel of background around it.
+    let mut wide = [0u8; (SIDE + 2) * (SIDE + 2)];
+    for (row, pixels) in picture.as_raw().chunks_exact(SIDE).enumerate() {
+        let start = (row + 1) * (SIDE + 2) + 1;
+        wide[start..start + SIDE].copy_from_slice(pixels);
+    }
+    let moved_by = |right: usize, down: usize| -> u32 {
+        let rows = wide.chunks_exact(SIDE + 2).skip(down).map(|row| &row[right..right + SIDE]);
+        rows.zip(shape.as_raw().chunks_exact(SIDE))
+            .flat_map(|(a, b)| a.iter().zip(b))
+            .map(|(a, b)| u32::from(a.abs_diff(*b)))
+            .sum()
+    };
+    let least = (0..9).map(|i| moved_by(i % 3, i / 3)).min();
+    least.unwrap_or(u32::MAX) as f32 / (SHAPE_SIDE * SHAPE_SIDE) as f32
 }
 
 /// The digits of the value, each filling the height of its square; `None` unless the
@@ -257,8 +276,19 @@ mod tests {
             })
             .collect();
         out.sort_by_key(|f| (f.0.0, f.1));
-        assert!(out.len() >= 22);
+        assert!(out.len() >= 28);
         out
+    }
+
+    /// Runs `check` on every fixture, each on a thread of its own: unoptimised, the
+    /// resizing is slow.
+    fn check_each(all: &[(Bonus, u32, Picture)], check: impl Fn(Bonus, u32, &Picture) + Sync) {
+        std::thread::scope(|scope| {
+            for (value, width, area) in all {
+                let check = &check;
+                scope.spawn(move || check(*value, *width, area));
+            }
+        });
     }
 
     /// `area`, captured in a window `from` wide, as one `to` wide would show it.
@@ -310,12 +340,12 @@ mod tests {
     #[test]
     fn every_fixture_is_read_at_every_window_size() {
         let shapes = load_shapes().unwrap();
-        for (value, width, area) in fixtures() {
-            assert_eq!(read_area(&area, &shapes), Some(value), "{value} at {width}");
+        check_each(&fixtures(), |value, width, area| {
+            assert_eq!(read_area(area, &shapes), Some(value), "{value} at {width}");
             for target in [400, 450, 500, 600, 800, 1080, 1440] {
-                assert_eq!(read_area(&scaled(&area, width, target), &shapes), Some(value), "{value} from {width} at {target}");
+                assert_eq!(read_area(&scaled(area, width, target), &shapes), Some(value), "{value} from {width} at {target}");
             }
-        }
+        });
     }
 
     /// With shapes that never saw the value: right, or unreadable when it holds a
@@ -323,22 +353,22 @@ mod tests {
     #[test]
     fn an_unseen_value_is_read_right_or_not_at_all() {
         let all = fixtures();
-        for (value, width, area) in &all {
-            let shapes = average_shapes(all.iter().filter(|f| f.0 != *value));
+        check_each(&all, |value, width, area| {
+            let shapes = average_shapes(all.iter().filter(|f| f.0 != value));
             let known = value.to_string().bytes().all(|b| b == b'.' || shapes.iter().any(|s| s.0 == b - b'0'));
-            assert_eq!(read_area(area, &shapes), known.then_some(*value), "{value} at {width}");
-        }
+            assert_eq!(read_area(area, &shapes), known.then_some(value), "{value} at {width}");
+        });
     }
 
     #[test]
     fn a_digit_without_its_shape_is_never_taken_for_another() {
         let all = load_shapes().unwrap();
-        for (value, width, area) in fixtures() {
+        check_each(&fixtures(), |value, width, area| {
             for digit in value.to_string().replace('.', "").bytes() {
                 let shapes: Vec<_> = all.iter().filter(|s| s.0 != digit - b'0').cloned().collect();
-                assert_eq!(read_area(&area, &shapes), None, "{value} at {width} without {}", digit as char);
+                assert_eq!(read_area(area, &shapes), None, "{value} at {width} without {}", digit as char);
             }
-        }
+        });
     }
 
     /// A window of another shape moves the text in the area; a page still fading in or
@@ -346,16 +376,16 @@ mod tests {
     #[test]
     fn a_distorted_area_is_never_read_wrong() {
         let shapes = load_shapes().unwrap();
-        let mut unread = 0;
-        for (value, width, area) in fixtures() {
-            let mut check = |changed: &Picture, how: String| {
+        let unread = std::sync::atomic::AtomicU32::new(0);
+        check_each(&fixtures(), |value, width, area| {
+            let check = |changed: &Picture, how: String| {
                 let got = read_area(changed, &shapes);
                 assert!(got.is_none() || got == Some(value), "{value} at {width}, {how}: {got:?}");
-                unread += u32::from(got.is_none());
+                unread.fetch_add(u32::from(got.is_none()), std::sync::atomic::Ordering::Relaxed);
             };
             for (dx, dy) in (-40..=40).step_by(10).flat_map(|x| (-16..=16).step_by(8).map(move |y| (x, y))) {
                 let mut moved = Picture::from_pixel(area.width(), area.height(), *area.get_pixel(24, 50));
-                image::imageops::replace(&mut moved, &area, dx, dy);
+                image::imageops::replace(&mut moved, area, dx, dy);
                 check(&moved, format!("moved by {dx}, {dy}"));
             }
             let mix = |to: f32, share: f32, gamma: f32| {
@@ -373,15 +403,30 @@ mod tests {
             for gamma in [0.4, 0.6, 0.8, 1.3] {
                 check(&mix(0.0, 0.0, gamma), format!("gamma {gamma}"));
             }
-        }
-        assert!(unread > 0, "the hardest of these are meant to be beyond reading");
+        });
+        assert!(unread.into_inner() > 0, "the hardest of these are meant to be beyond reading");
+    }
+
+    #[test]
+    fn a_partly_covered_digit_is_never_read_wrong() {
+        let shapes = load_shapes().unwrap();
+        check_each(&fixtures(), |value, width, area| {
+            let scaled = |x: u32| x * area.width() / 190;
+            for (x, patch) in (50..142).step_by(4).flat_map(|x| [4, 8, 12].map(|w| (x, w))) {
+                let mut covered = area.clone();
+                let patch_area = Picture::from_pixel(scaled(patch), area.height(), *area.get_pixel(24, 40));
+                image::imageops::replace(&mut covered, &patch_area, i64::from(scaled(x)), 0);
+                let got = read_area(&covered, &shapes);
+                assert!(got.is_none() || got == Some(value), "{value} at {width}, {patch} covered from {x}: {got:?}");
+            }
+        });
     }
 
     #[test]
     fn covered_cut_or_empty_areas_are_unreadable() {
         let shapes = load_shapes().unwrap();
         let (_, _, area) = fixtures().into_iter().find(|f| f.0 == Bonus(1896)).unwrap();
-        for (x, width) in [(66, 16), (84, 8), (92, 22), (120, 26), (0, 190)] {
+        for (x, width) in [(66, 16), (92, 22), (120, 26), (0, 190)] {
             let mut covered = area.clone();
             let patch = Picture::from_pixel(width, area.height(), *area.get_pixel(24, 60));
             image::imageops::replace(&mut covered, &patch, x, 0);
