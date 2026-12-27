@@ -14,7 +14,7 @@ Hostname policy: each tia-tools app lives on its own single-level subdomain; the
 
 ## Deploy
 
-Requires Node.js. Uses Cloudflare's `cf` CLI, configured in `cloudflare.config.ts`; `cf` bundles the Worker with Wrangler, which is why `package.json` lists both. Run from this directory (`infra/worker/`):
+Requires Node.js 22.19 or later. Uses Cloudflare's `cf` CLI, configured in `cloudflare.config.ts`; `cf` bundles the Worker with Wrangler, which is why `package.json` lists both. Run from this directory (`infra/worker/`):
 
     npm install                 # once, and after package.json changes
     npx cf auth login           # MUST be the PROJECT Cloudflare account (the one holding tia.run), not a personal one
@@ -58,4 +58,4 @@ Tests, from the repository root (no packages needed): `node --test infra/worker/
 
 ## Rate limits
 
-Anonymous GitHub API allows 60 req/hr per egress IP; the 5-minute edge cache keeps usage far below that. If it ever becomes a problem: `npx cf workers secrets update GITHUB_TOKEN --worker tia-run-dist`, declared in `cloudflare.config.ts`, with the **bot's** PAT (never a personal one, per ADR-0011).
+Anonymous GitHub API allows 60 req/hr per egress IP; the 5-minute edge cache keeps usage far below that. If it ever becomes a problem: `npx cf workers secrets update GITHUB_TOKEN --worker tia-run-dist`, after adding `GITHUB_TOKEN: bindings.secret()` to `cloudflare.config.ts`, with the **bot's** PAT (never a personal one, per ADR-0011).
