@@ -6,6 +6,7 @@ Cargo.lock
 !resources/template/**/*.png
 !resources/guide/**/*.png
 !tests/fixtures/**/*.png
+!src/ocr/support_bonus_digits.png
 tmpclaude-*
 /debug/
 

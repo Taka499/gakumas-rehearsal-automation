@@ -1350,8 +1350,13 @@ impl eframe::App for GuiApp {
                                     |k| {
                                         let icon = icons.map(|i| &i.0[k]);
                                         let scores = self.live_chart.column_scores(k);
-                                        let card =
-                                            render_column_card_rgba(&stats.columns[k], &scores, icon)?;
+                                        let bonus = self.live_chart.support_bonus();
+                                        let card = render_column_card_rgba(
+                                            &stats.columns[k],
+                                            &scores,
+                                            icon,
+                                            bonus.as_ref(),
+                                        )?;
                                         clipboard::copy_rgba_image(card.0, card.1, &card.2)?;
                                         Ok(card)
                                     },
