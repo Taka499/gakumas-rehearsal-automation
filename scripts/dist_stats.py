@@ -12,7 +12,7 @@ Credentials come from the repo-root .env (gitignored):
   CF_ANALYTICS_TOKEN  - API token with Account Analytics: Read
                         + Workers KV Storage: Read
   CF_ACCOUNT_ID       - Cloudflare account id
-  CF_KV_NAMESPACE_ID  - id of the HISTORY namespace (see infra/worker/wrangler.toml)
+  CF_KV_NAMESPACE_ID  - id of the HISTORY namespace (see infra/worker/cloudflare.config.ts)
 
 Usage (from the repo root):  python scripts/dist_stats.py [--days 30]
 
