@@ -11,6 +11,7 @@
 pub mod model;
 pub mod preprocess;
 pub mod reconcile;
+pub mod support_bonus;
 
 pub use reconcile::Recovery;
 

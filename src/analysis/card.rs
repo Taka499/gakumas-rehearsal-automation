@@ -1,7 +1,7 @@
 //! The share card: one idol column as an image that explains itself to someone
 //! who has never seen the app (docs/EXECPLAN_SHARE_COLUMN_CARD.md).
 //!
-//! Header: portrait, stage (`ステージ2`), run count. Below it the column's box plot
+//! Header: portrait, stage (`ステージ2`), run count and support bonus. Below it the column's box plot
 //! and a histogram of its runs on one scale, and beside them the name and full value
 //! of each part. The average stands among them in score order, larger and in a box
 //! of its own; a diamond marks it in the box plot and beside its name.
@@ -14,6 +14,7 @@ use super::charts::{
 };
 use super::fonts;
 use super::statistics::ColumnStats;
+use crate::ocr::support_bonus::SessionBonus;
 use anyhow::{Context, Result};
 use plotters::coord::Shift;
 use plotters::prelude::*;
@@ -44,6 +45,12 @@ const NAME_X: i32 = 330;
 
 const STAGE_PX: u32 = 44;
 const COUNT_PX: u32 = 34;
+/// The support bonus under the stage and the run count: both rows' distance from the
+/// middle of the header, the text sizes, and the height of its picture.
+const HEADER_ROW_DY: i32 = 25;
+const BONUS_NAME_PX: u32 = 24;
+const BONUS_PX: u32 = 30;
+const BONUS_PICTURE_H: u32 = 48;
 const NAME_PX: u32 = 30;
 const VALUE_PX: u32 = 36;
 /// Smallest distance between the centres of two rows of text.
@@ -70,11 +77,12 @@ const INK: RGBColor = RGBColor(30, 30, 30);
 const LEADER_COLOR: RGBColor = RGBColor(170, 170, 170);
 
 /// Renders the share card of one column: `(width, height, rgba_bytes)`. `scores`
-/// are the runs `col` was calculated from.
+/// are the runs `col` was calculated from, `bonus` the support bonus they ran with.
 pub fn render_column_card_rgba(
     col: &ColumnStats,
     scores: &[u32],
     icon: Option<&ColumnIcon>,
+    bonus: Option<&SessionBonus>,
 ) -> Result<(u32, u32, Vec<u8>)> {
     fonts::register()?;
     let icon = icon.filter(|(w, h, _)| *w > 0 && *h > 0);
@@ -86,7 +94,7 @@ pub fn render_column_card_rgba(
     {
         let root = BitMapBackend::with_buffer(&mut rgb, (CARD_W, height)).into_drawing_area();
         root.fill(&WHITE).context("Failed to fill card background")?;
-        draw_header(&root, col, icon, MARGIN + header_h / 2)?;
+        draw_header(&root, col, icon, bonus, MARGIN + header_h / 2)?;
 
         let (parts, mean_at) = draw_column_box(&root, col, plot_top)?;
         let (text_ys, mean_y) = row_ys(col, &parts.each_ref().map(|p| p.y), mean_at.1, plot_top);
@@ -232,11 +240,13 @@ fn draw_column_box(
     Ok((parts, chart.backend_coord(&(0.5, col.mean))))
 }
 
-/// Portrait, stage and run count, vertically centred on `y`.
+/// Portrait, stage, run count and support bonus, vertically centred on `y`. A card
+/// without a portrait has no start page either, and so no bonus.
 fn draw_header(
     root: &DrawingArea<BitMapBackend, Shift>,
     col: &ColumnStats,
     icon: Option<&ColumnIcon>,
+    bonus: Option<&SessionBonus>,
     y: i32,
 ) -> Result<()> {
     let mut x = MARGIN;
@@ -248,13 +258,46 @@ fn draw_header(
         }
         x += *w as i32 + 20;
     }
+    let mut row = y;
+    if let Some(bonus) = bonus.filter(|_| icon.is_some()) {
+        row -= HEADER_ROW_DY;
+        draw_bonus(root, bonus, x, y + HEADER_ROW_DY)?;
+    }
     let stage = format!("ステージ{}", col.stage);
     let bold = FontStyle::Bold;
-    draw_text(root, &stage, (fonts::TEXT, STAGE_PX, bold), HPos::Left, (x, y))?;
+    draw_text(root, &stage, (fonts::TEXT, STAGE_PX, bold), HPos::Left, (x, row))?;
 
     let count = format!("n={}", format_thousands(col.count as f64));
     let count_style = (fonts::NUMBER, COUNT_PX, FontStyle::Normal);
-    draw_text(root, &count, count_style, HPos::Right, (CARD_W as i32 - MARGIN, y))
+    draw_text(root, &count, count_style, HPos::Right, (CARD_W as i32 - MARGIN, row))
+}
+
+/// The support bonus from `x` to the right margin, vertically centred on `y`: its
+/// name and value, or what the game showed when that could not be read.
+fn draw_bonus(root: &DrawingArea<BitMapBackend, Shift>, bonus: &SessionBonus, x: i32, y: i32) -> Result<()> {
+    let value = match bonus {
+        SessionBonus::Values { first, latest, between: true } => format!("{first}→…→{latest}%"),
+        SessionBonus::Values { first, latest, .. } if first == latest => format!("{first}%"),
+        SessionBonus::Values { first, latest, .. } => format!("{first}→{latest}%"),
+        SessionBonus::Picture(picture) => {
+            if picture.width() == 0 || picture.height() == 0 {
+                return Ok(());
+            }
+            let w = (picture.width() * BONUS_PICTURE_H / picture.height()).max(1);
+            let filter = image::imageops::FilterType::Lanczos3;
+            let sized = image::imageops::resize(picture, w, BONUS_PICTURE_H, filter);
+            let rgb = sized.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            let at = (x, y - BONUS_PICTURE_H as i32 / 2);
+            if let Some(el) = BitMapElement::with_owned_buffer(at, (w, BONUS_PICTURE_H), rgb) {
+                root.draw(&el)?;
+            }
+            return Ok(());
+        }
+    };
+    let regular = FontStyle::Normal;
+    draw_text(root, "サポートボーナス", (fonts::TEXT, BONUS_NAME_PX, regular), HPos::Left, (x, y))?;
+    let right = CARD_W as i32 - MARGIN;
+    draw_text(root, &value, (fonts::NUMBER, BONUS_PX, regular), HPos::Right, (right, y))
 }
 
 /// One `name … value` row, vertically centred on `y`.
@@ -409,6 +452,7 @@ mod tests {
     use super::super::charts::{ColumnIcons, LIVE_ICON_HEIGHT, MEDIAN_COLOR, WHISKER_COLOR};
     use super::super::statistics::DataSetStats;
     use super::*;
+    use crate::ocr::support_bonus::Bonus;
 
     fn column(scores: &[u32]) -> ColumnStats {
         let rows: Vec<[[u32; 3]; 3]> = scores.iter().map(|s| [[*s; 3]; 3]).collect();
@@ -472,7 +516,7 @@ mod tests {
     #[test]
     fn the_card_with_a_portrait_is_square() {
         let scores = [400_000, 500_000, 700_000];
-        let (w, h, _) = render_column_card_rgba(&column(&scores), &scores, Some(&portrait())).unwrap();
+        let (w, h, _) = render_column_card_rgba(&column(&scores), &scores, Some(&portrait()), None).unwrap();
         assert_eq!(w, h);
     }
 
@@ -481,7 +525,7 @@ mod tests {
         // Mean far from the median, so nothing else is behind the diamond's middle.
         let scores = [vec![100_000; 60], vec![900_000; 40]].concat();
         let col = column(&scores);
-        let (w, _, rgba) = render_column_card_rgba(&col, &scores, None).unwrap();
+        let (w, _, rgba) = render_column_card_rgba(&col, &scores, None, None).unwrap();
         let px = |x: i32, y: i32| {
             let i = ((y * w as i32 + x) * 4) as usize;
             RGBColor(rgba[i], rgba[i + 1], rgba[i + 2])
@@ -546,7 +590,7 @@ mod tests {
         for scores in [spread, crowded, equal, vec![1], mistyped] {
             let col = column(&scores);
             for icon in [None, Some(portrait())] {
-                let (w, h, rgba) = render_column_card_rgba(&col, &scores, icon.as_ref()).unwrap();
+                let (w, h, rgba) = render_column_card_rgba(&col, &scores, icon.as_ref(), None).unwrap();
                 assert_eq!(rgba.len(), (w * h * 4) as usize);
                 let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
                 let w = w as i32;
@@ -595,7 +639,7 @@ mod tests {
         let steps = (0..81).map(|i| 300_000 + i * 5_000).collect();
         let scores = [[100_000].repeat(20), steps, vec![900_000]].concat();
         let col = column(&scores);
-        let (w, _, rgba) = render_column_card_rgba(&col, &scores, None).unwrap();
+        let (w, _, rgba) = render_column_card_rgba(&col, &scores, None, None).unwrap();
         let px = |x: i32, y: i32| {
             let i = ((y * w as i32 + x) * 4) as usize;
             RGBColor(rgba[i], rgba[i + 1], rgba[i + 2])
@@ -642,7 +686,7 @@ mod tests {
             let middle = (0..300).map(|i| 300_000 + shift * 3_000 + (i * 7_919) % 250_007);
             let scores: Vec<u32> = [100_000, 900_000].into_iter().chain(middle).collect();
             let col = column(&scores);
-            let (w, _, rgba) = render_column_card_rgba(&col, &scores, None).unwrap();
+            let (w, _, rgba) = render_column_card_rgba(&col, &scores, None, None).unwrap();
             let top = MARGIN + TEXT_HEADER_H + HEADER_GAP;
             for v in [col.quartile_3, col.median, col.quartile_1] {
                 let down = (col.max as f64 - v) / (col.max - col.min) as f64;
@@ -687,7 +731,7 @@ mod tests {
         let scores: Vec<u32> = groups.iter().flat_map(|(s, n)| vec![*s; *n]).collect();
         let col = column(&scores);
         assert_eq!((col.quartile_1, col.quartile_3), (500_000.0, 700_000.0));
-        let (w, _, rgba) = render_column_card_rgba(&col, &scores, None).unwrap();
+        let (w, _, rgba) = render_column_card_rgba(&col, &scores, None, None).unwrap();
         let top = MARGIN + TEXT_HEADER_H + HEADER_GAP;
         for (i, (_, count)) in groups.into_iter().enumerate() {
             let y = top + PLOT_H - (PLOT_H * (2 * i as i32 + 1)) / 10 + 20;
@@ -708,7 +752,7 @@ mod tests {
         let scores = [500_000; 1234];
         let col = column(&scores);
         let icon = portrait();
-        let (w, _, rgba) = render_column_card_rgba(&col, &scores, Some(&icon)).unwrap();
+        let (w, _, rgba) = render_column_card_rgba(&col, &scores, Some(&icon), None).unwrap();
         let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
         let px = |x: i32, y: i32| rgb[((y * w as i32 + x) * 3) as usize..][..3].to_vec();
         let (right, bottom) = (MARGIN + icon.0 as i32 - 1, MARGIN + icon.1 as i32 - 1);
@@ -726,10 +770,46 @@ mod tests {
     }
 
     #[test]
+    fn the_support_bonus_is_whole_under_the_stage_and_the_count() {
+        let scores = [500_000; 12];
+        let (col, icon) = (column(&scores), portrait());
+        let left = MARGIN + icon.0 as i32 + 2;
+        let split = 380; // between the names and the numbers
+        let middle = MARGIN + icon.1 as i32 / 2;
+        let draw = |bonus: &SessionBonus| {
+            let (w, h, rgba) = render_column_card_rgba(&col, &scores, Some(&icon), Some(bonus)).unwrap();
+            assert_eq!((w, h), (CARD_W, CARD_W), "still square");
+            rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<u8>>()
+        };
+        let (w, rows) = (CARD_W as i32, (middle, MARGIN + icon.1 as i32 + HEADER_GAP / 2));
+        for (latest, between, text) in [
+            (1882, false, "18.82%"),
+            (1896, false, "18.82→18.96%"),
+            (1896, true, "18.82→…→18.96%"),
+        ] {
+            let rgb = draw(&SessionBonus::Values { first: Bonus(1882), latest: Bonus(latest), between });
+            let name = ink(&rgb, w, (left, split), rows);
+            let font = (fonts::TEXT, BONUS_NAME_PX, FontStyle::Normal);
+            assert!(name == shape_alone("サポートボーナス", font), "name");
+            let value = ink(&rgb, w, (split, w), rows);
+            let font = (fonts::NUMBER, BONUS_PX, FontStyle::Normal);
+            assert!(value == shape_alone(text, font), "{text}");
+            let stage = ink(&rgb, w, (left, split), (MARGIN - 8, middle));
+            let font = (fonts::TEXT, STAGE_PX, FontStyle::Bold);
+            assert!(stage == shape_alone("ステージ2", font), "stage");
+        }
+
+        let picture = image::RgbaImage::from_pixel(190, 80, image::Rgba([10, 60, 200, 255]));
+        let rgb = draw(&SessionBonus::Picture(picture));
+        let at = |x: i32, y: i32| rgb[((y * w + x) * 3) as usize..][..3].to_vec();
+        assert_eq!(at(left + 40, middle + HEADER_ROW_DY), vec![10, 60, 200]);
+    }
+
+    #[test]
     fn no_runs_does_not_panic() {
         let stats = DataSetStats::from_score_rows(&[]);
         for col in &stats.columns {
-            render_column_card_rgba(col, &[], None).unwrap();
+            render_column_card_rgba(col, &[], None, None).unwrap();
         }
     }
 
@@ -750,12 +830,19 @@ mod tests {
             .collect();
         let tight = [vec![1_199_234; 60], vec![1_199_300; 41], vec![2_999_999]].concat();
         let dir = std::env::temp_dir();
-        for (name, scores, icon) in [
-            ("wide", wide.clone(), icons.as_ref().map(|i| i.0[5].clone())),
-            ("tight", tight, icons.as_ref().map(|i| i.0[5].clone())),
-            ("plain", wide, None),
+        let values = |first, latest, between| SessionBonus::Values {
+            first: Bonus(first),
+            latest: Bonus(latest),
+            between,
+        };
+        let area = image::open("tests/fixtures/support_bonus/13.18_541.png").unwrap().to_rgba8();
+        for (name, scores, icon, bonus) in [
+            ("wide", wide.clone(), icons.as_ref().map(|i| i.0[5].clone()), values(1896, 1896, false)),
+            ("tight", tight, icons.as_ref().map(|i| i.0[5].clone()), values(1882, 1896, true)),
+            ("unread", wide.clone(), icons.as_ref().map(|i| i.0[5].clone()), SessionBonus::Picture(area)),
+            ("plain", wide, None, values(808, 808, false)),
         ] {
-            let (w, h, rgba) = render_column_card_rgba(&column(&scores), &scores, icon.as_ref()).unwrap();
+            let (w, h, rgba) = render_column_card_rgba(&column(&scores), &scores, icon.as_ref(), Some(&bonus)).unwrap();
             let file = dir.join(format!("card_{name}.png"));
             image::RgbaImage::from_raw(w, h, rgba).unwrap().save(&file).unwrap();
             println!("wrote {}", file.display());

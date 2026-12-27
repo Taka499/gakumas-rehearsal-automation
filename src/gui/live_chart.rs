@@ -12,6 +12,7 @@ use eframe::egui::{self, TextureHandle};
 
 use crate::analysis::charts::ColumnIcons;
 use crate::analysis::statistics::DataSetStats;
+use crate::ocr::support_bonus::SessionBonus;
 
 /// Cached live distribution figure. Lives on `GuiApp` (not `GuiState`) because
 /// `TextureHandle` is not `Debug`.
@@ -136,6 +137,12 @@ impl LiveChartCache {
     /// Portraits behind the current figure (for the native-resolution copy).
     pub fn icons(&self) -> Option<&ColumnIcons> {
         self.icons.as_ref()
+    }
+
+    /// Support bonus of the session behind the current figure. Reads its start
+    /// pages from disk, so only for an action such as a copy.
+    pub fn support_bonus(&self) -> Option<SessionBonus> {
+        self.icons_session.as_deref().and_then(crate::automation::lineup::session_bonus)
     }
 
     pub fn stats(&self) -> Option<&DataSetStats> {

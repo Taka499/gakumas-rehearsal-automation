@@ -22,6 +22,7 @@ use image::{ImageBuffer, Rgba};
 use super::config::RelativeRect;
 use super::state::{LineupGate, LineupVerdict};
 use crate::ocr::preprocess::crop_region;
+use crate::ocr::support_bonus::{self, SessionBonus};
 
 /// File name of the once-per-session start-page capture inside a session folder.
 pub const START_PAGE_FILENAME: &str = "start_page.png";
@@ -58,6 +59,65 @@ pub fn load_start_page(session_dir: &Path) -> Option<Icon> {
             crate::log(&format!("Lineup: cannot read {}: {}", path.display(), e));
             None
         }
+    }
+}
+
+/// The start pages saved when a resumed or extended run began with another support
+/// bonus than before: `start_page_2.png`, `start_page_3.png` …, by number, which is
+/// their order in time. The baseline is the first page and not among them.
+fn later_start_pages(session_dir: &Path) -> Vec<(u32, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(session_dir) else {
+        return Vec::new();
+    };
+    let mut pages: Vec<(u32, PathBuf)> = entries
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_name()?.to_str()?;
+            let n = name.strip_prefix("start_page_")?.strip_suffix(".png")?.parse().ok()?;
+            Some((n, path))
+        })
+        .collect();
+    pages.sort();
+    pages
+}
+
+fn load_later_page(path: &Path) -> Option<Icon> {
+    image::open(path)
+        .inspect_err(|e| crate::log(&format!("Lineup: cannot read {}: {}", path.display(), e)))
+        .ok()
+        .map(|img| img.to_rgba8())
+}
+
+/// The support bonus the session ran with; `None` without a saved start page.
+pub fn session_bonus(session_dir: &Path) -> Option<SessionBonus> {
+    let baseline = load_start_page(session_dir)?;
+    let later = later_start_pages(session_dir);
+    let later = later.iter().filter_map(|(_, path)| load_later_page(path));
+    SessionBonus::from_pages(std::iter::once(baseline).chain(later))
+}
+
+/// Saves `page` beside the `baseline` when its support bonus is not the one the
+/// session last ran with, so the share card can show both. Reads one kept page at
+/// most, however many there are.
+fn keep_changed_bonus(session_dir: &Path, baseline: &Icon, page: &Icon) {
+    let later = later_start_pages(session_dir);
+    // A kept page that cannot be loaded says nothing about the last bonus, so this one
+    // is kept too; the baseline stands for it only when no other page was kept.
+    let last = match later.last() {
+        Some((_, path)) => load_later_page(path),
+        None => Some(baseline.clone()),
+    };
+    if last.as_ref().is_some_and(|last| support_bonus::same(last, page)) {
+        return;
+    }
+    let show = |p: Option<&Icon>| {
+        p.and_then(support_bonus::read).map_or("unreadable".to_string(), |b| format!("{b}%"))
+    };
+    crate::log(&format!("Lineup: support bonus {} -> {}", show(last.as_ref()), show(Some(page))));
+    let n = later.last().map_or(2, |(n, _)| n.saturating_add(1));
+    let path = session_dir.join(format!("start_page_{n}.png"));
+    if let Err(e) = page.save(&path) {
+        crate::log(&format!("Lineup: cannot save {}: {}", path.display(), e));
     }
 }
 
@@ -157,16 +217,38 @@ pub const MISMATCH_MESSAGE: &str = "編成が前回のセッションと異な�
 
 /// Production [`LineupGate`]: the baseline is `<session>/start_page.png`.
 /// First call in a session without a baseline saves the page (`Saved`);
-/// later invocations compare against it and never overwrite it.
+/// later invocations compare against it and never overwrite it. One that starts
+/// with another support bonus runs, and its page is kept beside the baseline.
 pub struct FileLineupGate {
     session_dir: PathBuf,
     regions: [RelativeRect; 9],
     threshold: f32,
+    /// Compares and keeps the support bonus, so that the first click does not wait for
+    /// the disk.
+    bonus_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl FileLineupGate {
     pub fn new(session_dir: PathBuf, regions: [RelativeRect; 9], threshold: f32) -> Self {
-        Self { session_dir, regions, threshold }
+        Self { session_dir, regions, threshold, bonus_worker: None }
+    }
+}
+
+impl FileLineupGate {
+    fn wait_for_bonus(&mut self) {
+        if let Some(worker) = self.bonus_worker.take()
+            && worker.join().is_err()
+        {
+            crate::log("Lineup: keeping the support bonus failed");
+        }
+    }
+}
+
+/// A run is over only once its gate is dropped, so the page of one run is kept before
+/// the next run of the session looks at the pages.
+impl Drop for FileLineupGate {
+    fn drop(&mut self) {
+        self.wait_for_bonus();
     }
 }
 
@@ -196,6 +278,13 @@ impl LineupGate for FileLineupGate {
                     per_slot.join(" ")
                 ));
                 if cmp.matched {
+                    self.wait_for_bonus(); // keeps the pages in order
+                    let (dir, page) = (self.session_dir.clone(), page.clone());
+                    self.bonus_worker = std::thread::Builder::new()
+                        .name("support-bonus".to_string())
+                        .spawn(move || keep_changed_bonus(&dir, &saved, &page))
+                        .inspect_err(|e| crate::log(&format!("Lineup: support bonus not kept: {e}")))
+                        .ok();
                     LineupVerdict::Matched
                 } else {
                     LineupVerdict::Mismatch(MISMATCH_MESSAGE.to_string())
@@ -208,6 +297,7 @@ impl LineupGate for FileLineupGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ocr::support_bonus::Bonus;
 
     fn solid(w: u32, h: u32, rgb: [u8; 3]) -> Icon {
         ImageBuffer::from_pixel(w, h, Rgba([rgb[0], rgb[1], rgb[2], 255]))
@@ -327,6 +417,80 @@ mod tests {
         let (page2, _) = page_with_slots(changed);
         assert_eq!(gate.check(&page2), LineupVerdict::Mismatch(MISMATCH_MESSAGE.to_string()));
         assert_eq!(std::fs::read(start_page_path(&dir)).unwrap(), saved_bytes, "baseline untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 720x1280 page with the support bonus of a fixture on it.
+    fn page_with_bonus(value: &str) -> Icon {
+        let path = format!("{}/tests/fixtures/support_bonus/{value}_720.png", env!("CARGO_MANIFEST_DIR"));
+        let mut page = solid(720, 1280, [0, 60, 200]);
+        image::imageops::replace(&mut page, &image::open(path).unwrap().to_rgba8(), 20, 1046);
+        page
+    }
+
+    #[test]
+    fn a_later_start_is_kept_only_when_the_support_bonus_changed() {
+        let dir = std::env::temp_dir().join(format!("lineup_bonus_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(session_bonus(&dir), None);
+        let regions = crate::automation::config::AutomationConfig::default().icon_regions;
+        let mut gate = FileLineupGate::new(dir.clone(), regions, 20.0);
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        let values = |first, latest, between| {
+            Some(SessionBonus::Values { first: Bonus(first), latest: Bonus(latest), between })
+        };
+
+        assert_eq!(gate.check(&page_with_bonus("18.12")), LineupVerdict::Saved);
+        let mut start = |page: &Icon| {
+            assert_eq!(gate.check(page), LineupVerdict::Matched);
+            gate.wait_for_bonus();
+        };
+        start(&page_with_bonus("18.12"));
+        assert_eq!(files(), 1);
+        assert_eq!(session_bonus(&dir), values(1812, 1812, false));
+
+        start(&page_with_bonus("18.54"));
+        start(&page_with_bonus("18.54"));
+        assert_eq!(files(), 2);
+        assert_eq!(session_bonus(&dir), values(1812, 1854, false));
+
+        start(&page_with_bonus("18.56"));
+        assert_eq!(files(), 3);
+        assert_eq!(session_bonus(&dir), values(1812, 1856, true));
+
+        // A missing page hides none after it, and its number is not used again.
+        std::fs::remove_file(dir.join("start_page_2.png")).unwrap();
+        assert_eq!(session_bonus(&dir), values(1812, 1856, false));
+        start(&page_with_bonus("18.12"));
+        assert!(dir.join("start_page_4.png").exists());
+        assert_eq!(session_bonus(&dir), values(1812, 1812, true));
+
+        // A damaged newest page does not hide a change behind the baseline's value.
+        std::fs::write(dir.join("start_page_5.png"), "damaged").unwrap();
+        start(&page_with_bonus("18.12"));
+        assert!(dir.join("start_page_6.png").exists());
+
+        // An unreadable bonus is kept once, not at every start.
+        let blank = solid(720, 1280, [0, 60, 200]);
+        start(&blank);
+        start(&blank);
+        assert_eq!(files(), 6);
+        assert_eq!(session_bonus(&dir), Some(SessionBonus::Picture(support_bonus::crop(&blank))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_that_is_over_has_kept_its_changed_bonus() {
+        let dir = std::env::temp_dir().join(format!("lineup_runs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let regions = crate::automation::config::AutomationConfig::default().icon_regions;
+        for (n, value) in ["18.12", "18.54", "18.56", "18.12"].into_iter().enumerate() {
+            // One gate for each run, as in the runner.
+            FileLineupGate::new(dir.clone(), regions, 20.0).check(&page_with_bonus(value));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), n + 1);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
