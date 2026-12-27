@@ -37,7 +37,10 @@ function fakeEnv() {
       list: async ({ prefix }) => ({ keys: [...limits.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })) }),
       put: async (key, value, options) => limits.set(key, options),
     },
-    UPLOADS: { put: async (key, value, options) => images.set(key, { value, options }) },
+    UPLOADS: {
+      head: async (key) => images.get(key) || null,
+      put: async (key, value, options) => images.set(key, { value, options }),
+    },
   };
 }
 
@@ -82,6 +85,8 @@ test("anything but a whole game-shaped PNG is refused", async () => {
   oddHeader[25] = 7; // no such colour type
   assert.equal(cleanPng(oddHeader), null);
   assert.equal(cleanPng(png(720, 1280, [chunk("PLTE", Buffer.alloc(771))])), null);
+  assert.equal(cleanPng(png(720, 1280, [chunk("IHDR", "someone")])), null);
+  assert.equal(cleanPng(png(720, 1280, [chunk("PLTE", Buffer.alloc(3)), chunk("PLTE", Buffer.alloc(3))])), null);
   for (const [width, height] of [[720, 1280], [721, 1281], [540, 960], [1440, 2560]]) assert.ok(isGameShape({ width, height }));
 });
 
@@ -107,6 +112,19 @@ test("an image sent again is accepted without another write", async () => {
   assert.equal(writes, 2);
   assert.equal((await post(env, png(720, 1280), { "CF-Connecting-IP": "192.0.2.2" })).status, 200);
   assert.equal(writes, 4);
+});
+
+test("an image whose storing failed can be sent again", async () => {
+  const env = fakeEnv();
+  const put = env.UPLOADS.put;
+  env.UPLOADS.put = async () => {
+    throw new Error("storage down");
+  };
+  assert.equal((await post(env, png(720, 1280))).status, 502);
+  env.UPLOADS.put = put;
+  assert.equal((await post(env, png(720, 1280))).status, 200);
+  assert.equal(env.images.size, 1);
+  assert.equal(env.limits.size, 1);
 });
 
 test("too large, other sites and a missing binding are refused", async () => {

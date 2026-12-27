@@ -31,7 +31,7 @@ export function cleanPng(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const kept = [bytes.subarray(0, 8)];
   let size = null;
-  let hasData = false;
+  let seen = "";
   for (let at = 8; at + 12 <= bytes.length; ) {
     const end = at + 12 + view.getUint32(at);
     if (end > bytes.length) return null;
@@ -40,11 +40,14 @@ export function cleanPng(bytes) {
       if (type !== "IHDR" || end !== at + 25 || !isHeader(bytes.subarray(at + 16, at + 21))) return null;
       size = { width: view.getUint32(at + 8), height: view.getUint32(at + 12) };
     }
-    if (type === "IDAT") hasData = true;
     if (type === "PLTE" && end - at - 12 > 768) return null;
     if (type === "IEND" && end !== at + 12) return null;
-    if (PICTURE_CHUNKS.includes(type)) kept.push(bytes.subarray(at, end));
-    if (type === "IEND") return hasData ? { ...size, png: concat(kept) } : null;
+    if (PICTURE_CHUNKS.includes(type)) {
+      kept.push(bytes.subarray(at, end));
+      seen += type;
+    }
+    // One header, at most one palette, then the pixels.
+    if (type === "IEND") return /^IHDR(PLTE)?(IDAT)+IEND$/.test(seen) ? { ...size, png: concat(kept) } : null;
     at = end;
   }
   return null;
@@ -109,10 +112,11 @@ export async function receiveUpload(env, request, day, bucket) {
   const digest = await crypto.subtle.digest("SHA-256", image.png);
   const sha = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
   const limitKey = `up/${day}/${bucket}/${sha.slice(0, 16)}`;
-  // Sent earlier today: it is stored already, and writing it again would not count.
-  if (names.includes(limitKey)) return answer(200);
-  await env.HISTORY.put(limitKey, "1", { expirationTtl: LIMIT_TTL });
-  await env.UPLOADS.put(`start-page/${day}/${sha}.png`, image.png, {
+  const imageKey = `start-page/${day}/${sha}.png`;
+  // Sent earlier today: counted already, and stored unless that write failed.
+  if (!names.includes(limitKey)) await env.HISTORY.put(limitKey, "1", { expirationTtl: LIMIT_TTL });
+  else if (await env.UPLOADS.head(imageKey)) return answer(200);
+  await env.UPLOADS.put(imageKey, image.png, {
     httpMetadata: { contentType: "image/png", cacheControl: "private, no-cache" },
     customMetadata: { width: String(image.width), height: String(image.height) },
   });
