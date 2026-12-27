@@ -411,6 +411,26 @@ mod tests {
         }
     }
 
+    /// Reads every start page in the folder START_PAGES, such as downloaded uploads:
+    /// START_PAGES=<folder> GAKUMAS_NO_MANIFEST=1 cargo test start_page_folder -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn start_page_folder() {
+        let shapes = load_shapes().unwrap();
+        for entry in std::fs::read_dir(std::env::var("START_PAGES").unwrap()).unwrap() {
+            let path = entry.unwrap().path();
+            let Ok(page) = image::open(&path) else { continue };
+            let area = crop(&page.to_rgba8());
+            let value = read_area(&area, &shapes).map_or("unreadable".to_string(), |b| b.to_string());
+            println!("{}: {value}", path.file_name().unwrap().display());
+            for picture in digit_pictures(&area).unwrap_or_default() {
+                let mut all: Vec<_> = shapes.iter().map(|s| (difference(&picture, &s.1), s.0)).collect();
+                all.sort_by(|a, b| a.0.total_cmp(&b.0));
+                println!("    {} at {:.1}, then {} at {:.1}", all[0].1, all[0].0, all[1].1, all[1].0);
+            }
+        }
+    }
+
     /// A start page showing the fixture `value`.
     fn page(value: u32) -> Picture {
         let (_, _, area) = fixtures().into_iter().find(|f| f.0 == Bonus(value) && f.1 == 720).unwrap();
