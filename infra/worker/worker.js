@@ -13,6 +13,9 @@
 //   GET /download/<asset>  -> 302 to that GitHub release asset
 //   GET / or /latest       -> 302 to the dist repo's latest-release page
 //   POST /feedback         -> create an issue in the private feedback repo
+//   GET, POST /upload      -> page that sends a start-page image to a private bucket
+
+import { receiveUpload, uploadPage } from "./upload.mjs";
 
 const REPO = "tia-tools/releases";
 const RELEASES_PAGE = `https://github.com/${REPO}/releases`;
@@ -39,6 +42,7 @@ export default {
           return new Response("Method not allowed\n", { status: 405 });
         return await feedback(env, request);
       }
+      if (path === "/upload" || path === "/upload/") return await upload(env, request);
       return new Response("Not found\n", { status: 404 });
     } catch (err) {
       return new Response("Upstream error\n", { status: 502 });
@@ -277,6 +281,14 @@ async function feedback(env, request) {
   return new Response(JSON.stringify({ ok: true }) + "\n", {
     headers: { "content-type": "application/json; charset=utf-8" },
   });
+}
+
+async function upload(env, request) {
+  if (request.method === "GET" || request.method === "HEAD") return uploadPage();
+  if (request.method !== "POST") return new Response("Method not allowed\n", { status: 405 });
+  const ip = request.headers.get("CF-Connecting-IP") || "";
+  const day = new Date().toISOString().slice(0, 10);
+  return receiveUpload(env, request, day, await dailyBucket(ip, day, env.HASH_SALT || ""));
 }
 
 function ghHeaders(env) {
