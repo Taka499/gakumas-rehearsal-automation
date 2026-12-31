@@ -114,6 +114,23 @@ pub fn preprocess(
     Ok(GrayCrop { width, height, pixels })
 }
 
+/// Sideways shifts, in pixels, at which a stage that is still flagged is read
+/// again. The row model can drop a digit at one horizontal position and read
+/// it a pixel or two away (#59).
+const RETRY_SHIFTS: [i32; 2] = [2, -2];
+
+/// `crop` moved `dx` pixels to the right (left when negative), the freed columns
+/// filled with the edge column.
+fn shift_columns(crop: &GrayCrop, dx: i32) -> GrayCrop {
+    let last = crop.width as i32 - 1;
+    let pixels = crop
+        .pixels
+        .chunks_exact(crop.width as usize)
+        .flat_map(|row| (0..=last).map(move |x| row[(x - dx).clamp(0, last) as usize]))
+        .collect();
+    GrayCrop { pixels, ..*crop }
+}
+
 type Runnable = Arc<TypedRunnableModel>;
 
 fn load(kind: CropKind) -> Result<Runnable> {
@@ -193,13 +210,14 @@ pub fn greedy_decode(logits: &[[f32; NUM_CLASSES]]) -> (String, f32) {
     (text, conf)
 }
 
-/// Preprocess, run, and decode one crop.
+/// Preprocess, run, and decode one crop, shifted sideways by `dx` pixels.
 pub fn read_region(
     img: &ImageBuffer<Rgba<u8>, Vec<u8>>,
     region: &RelativeRect,
     kind: CropKind,
+    dx: i32,
 ) -> Result<(String, f32)> {
-    let crop = preprocess(img, region, kind)?;
+    let crop = shift_columns(&preprocess(img, region, kind)?, dx);
     Ok(greedy_decode(&run_logits(kind, &crop)?))
 }
 
@@ -297,14 +315,18 @@ pub fn read_screenshot_model(
     let mut raw: [RawStage; 3] = Default::default();
     let mut darker = None;
     for s in 0..3 {
-        let (mut stage, mut reading) = read_stage(img, regions, s)?;
+        let (mut stage, mut reading) = read_stage(img, regions, s, 0)?;
         if stage.2 == Recovery::Flagged {
-            // The screenshot may carry Auto HDR's brightness boost. A second
-            // reading without it counts only when the total confirms it.
+            // The screenshot may carry Auto HDR's brightness boost: read it without.
             let darker = darker.get_or_insert_with(|| undo_auto_hdr_boost(img));
-            let (again, again_reading) = read_stage(darker, regions, s)?;
-            if again.2 == Recovery::Ok && total_confirms(again.0, again.1) {
-                (stage, reading) = (again, again_reading);
+            let retries = std::iter::once((&*darker, 0)).chain(RETRY_SHIFTS.map(|dx| (img, dx)));
+            for (source, dx) in retries {
+                let (again, again_reading) = read_stage(source, regions, s, dx)?;
+                // Another reading counts only when the total confirms it.
+                if again.2 == Recovery::Ok && total_confirms(again.0, again.1) {
+                    (stage, reading) = (again, again_reading);
+                    break;
+                }
             }
         }
         (readout.scores[s], readout.totals[s], readout.flags[s]) = stage;
@@ -316,14 +338,16 @@ pub fn read_screenshot_model(
 /// Scores, total and recovery of one stage.
 type StageResult = ([u32; 3], Option<u32>, Recovery);
 
-/// Reads stage `s` (0-based) of a screenshot at the reference size.
+/// Reads stage `s` (0-based) of a screenshot at the reference size, its crops
+/// shifted sideways by `dx` pixels.
 fn read_stage(
     img: &ImageBuffer<Rgba<u8>, Vec<u8>>,
     regions: &OcrRegions,
     s: usize,
+    dx: i32,
 ) -> Result<(StageResult, RawStage)> {
-    let (row_text, row_conf) = read_region(img, &regions.score[s], CropKind::Row)?;
-    let (total_text, total_conf) = read_region(img, &regions.total[s], CropKind::Total)?;
+    let (row_text, row_conf) = read_region(img, &regions.score[s], CropKind::Row, dx)?;
+    let (total_text, total_conf) = read_region(img, &regions.total[s], CropKind::Total, dx)?;
     let stage = stage_from_readings(&row_text, &total_text);
     Ok((stage, RawStage { row_text, row_conf, total_text, total_conf }))
 }
@@ -454,7 +478,7 @@ mod tests {
     fn decoded_text_matches_python_for_every_fixture_crop() {
         for c in fixture().crops {
             let kind = kind_of(&c.kind);
-            let (text, conf) = read_region(&load_png(&c.image), &region(kind, c.stage), kind).unwrap();
+            let (text, conf) = read_region(&load_png(&c.image), &region(kind, c.stage), kind, 0).unwrap();
             assert_eq!(text, c.text, "{} {} stage {}", c.image, c.kind, c.stage);
             assert!((conf - c.min_conf).abs() < 1e-3, "{} conf {conf} vs {}", c.image, c.min_conf);
         }
@@ -492,10 +516,10 @@ mod tests {
         let img = load_png("tests/fixtures/model_parity/720x1280_001_20260621_153829.png");
         for kind in [CropKind::Row, CropKind::Total] {
             let r = region(kind, 1);
-            read_region(&img, &r, kind).unwrap(); // load + warm up
+            read_region(&img, &r, kind, 0).unwrap(); // load + warm up
             let t = std::time::Instant::now();
             for _ in 0..20 {
-                read_region(&img, &r, kind).unwrap();
+                read_region(&img, &r, kind, 0).unwrap();
             }
             println!("{kind:?}: {:.1} ms per crop", t.elapsed().as_secs_f64() * 1000.0 / 20.0);
         }
@@ -624,6 +648,35 @@ mod tests {
         let r = read_screenshot_model(&img, &cfg.ocr_regions()).unwrap().0;
         assert_eq!(r.scores, [[1124924, 473307, 0], [501224, 0, 0], [1018867, 1370648, 0]]);
         assert_eq!(r.flags, [Recovery::Ok; 3]);
+    }
+
+    /// 720x1280 captures on which the row model drops the last digit of a 7-digit
+    /// score left of another one, with and without Auto HDR's boost, until the
+    /// crops are shifted (#59). The second has two such scores in one stage.
+    #[test]
+    fn model_reads_adjacent_seven_digit_scores_at_720() {
+        crate::automation::config::init_config();
+        let cfg: AutomationConfig =
+            serde_json::from_str(&std::fs::read_to_string(repo().join("config.json")).unwrap()).unwrap();
+        let captures: [(&str, [[u32; 3]; 3]); 2] = [
+            ("tests/fixtures/dropped_digit_samples/447_20261231_011407.png",
+             [[1272850, 1022044, 672864], [400351, 177091, 238193], [1656950, 1461514, 1138757]]),
+            ("tests/fixtures/dropped_digit_samples/677_20261231_022140.png",
+             [[1104397, 465207, 274679], [364762, 162871, 365555], [1401455, 1397355, 1543550]]),
+        ];
+        for (path, want) in captures {
+            let r = read_screenshot_model(&load_png(path), &cfg.ocr_regions()).unwrap().0;
+            assert_eq!(r.scores, want, "{path}");
+            assert_eq!(r.flags, [Recovery::Ok; 3], "{path}");
+        }
+    }
+
+    #[test]
+    fn shifting_a_crop_repeats_its_edge_column() {
+        let crop = GrayCrop { width: 4, height: 2, pixels: vec![1, 2, 3, 4, 5, 6, 7, 8] };
+        assert_eq!(shift_columns(&crop, 0), crop);
+        assert_eq!(shift_columns(&crop, 2).pixels, [1, 1, 1, 2, 5, 5, 5, 6]);
+        assert_eq!(shift_columns(&crop, -2).pixels, [3, 4, 4, 4, 7, 8, 8, 8]);
     }
 
     #[test]
