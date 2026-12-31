@@ -12,6 +12,18 @@ Format (per docs/EXECPLAN_CHANGELOG_AND_JP_NOTES.md):
 
 # 更新履歴 / Changelog
 
+## v0.14.0 — 2026-12-31
+
+成績カードにサポートボーナスが表示されるようになり、100万を超えるスコアが並んだときの読み取りも改善しました
+
+- 成績カードに、リハーサル開始画面の「サポートボーナス」の値を表示するようにしました。値をはっきり読み取れないときは、代わりに開始画面のその部分の画像を表示します
+- 再開や追加実行のときにサポートボーナスが変わっていた場合は、「18.82→18.96%」のように最初と最新の値を表示します
+- 100万以上のスコアが隣り合うと、左のスコアの最後の1桁を読み落として「要確認」になることがある問題を改善しました
+
+### English
+- Share card: shows the support bonus from the session's start page under the stage and run count. An unclear digit makes the card show that part of the page instead of a guess. If a resumed or extended series has another bonus, the card shows first→latest (#48, #54).
+- Score OCR: a stage still flagged after the reading without Auto HDR's brightness is read again with its crops shifted by 2 px, used only when the total confirms it. At 720x1280 the model could drop the last digit of a 7-digit score left of another one. In a 1000-rehearsal session all 7 such stages now read correctly; replay over 6,271 rows: 0 flagged, 0 wrong (#59).
+
 ## v0.13.3 — 2026-12-26
 
 成績カードで平均が目立つようになり、Discord に複数枚貼っても平均が隠れなくなりました
