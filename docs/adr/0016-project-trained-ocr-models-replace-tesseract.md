@@ -13,3 +13,7 @@ Source: `docs/EXECPLAN_CUSTOM_OCR_MODEL.md` decisions D1, D2, D4, D5, D9, D11a, 
 ## Amendment (2026-12-23): a second reading without Auto HDR's brightness
 
 A stage that comes out `Flagged` is read once more from a copy of the screenshot with the mid-tones darkened (`preprocess.rs::undo_auto_hdr_boost`), and that reading is used only when it is `Ok` and its scores add up exactly to its total. The models were trained without Windows' Auto HDR, whose brighter background made them drop a digit in 1 of 30 stages; with the second reading all 30 were right. Stages that read `Ok` or `Repaired` the first time are not touched. Source: issue #25.
+
+## Amendment (2026-12-31): a third reading with the crops shifted
+
+A stage still `Flagged` after the reading above is read again with its row and total crops shifted sideways by 2 px, first right, then left (`model.rs::RETRY_SHIFTS`), under the same rule: used only when it is `Ok` and adds up exactly to its total. At 720x1280 the row model can drop the last digit of a 7-digit score that has another 7-digit score to its right, depending on where the digits fall in the crop; the training data has 835 such pairs at 720x1280 against 7,120 at 721x1281. In one 1000-rehearsal session the first reading was wrong on 31 of 3,000 stages, the darker reading recovered 24, and the shifted one the other 7. The first reading still uses the unshifted crop, so consequence (1) and the parity fixture are unchanged. Retraining with more such pairs would fix the cause. Source: issue #59.
